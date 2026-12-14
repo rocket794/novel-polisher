@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Novel Polisher launcher with auto-update from GitHub (standard library only).
+"""Novel Polisher all-in-one launcher: setup page + auto-update from GitHub (standard library only).
+
+On start it opens a small setup page in the browser (a tiny local web server, not the polisher) that goes through:
+  1. Ollama   - running? if not: download link / start it, and waits until it is up;
+  2. model    - the model the polisher is set up to use; downloads it through Ollama if missing (with progress);
+  3. voice    - Listen tab only: downloads the Kokoro voice files from the official kokoro-onnx release if missing;
+  4. update   - the GitHub update described below (Install / Not now / Always buttons on the page);
+  5. start    - starts Novel Polisher and sends the page to it.
+Steps that already pass are ticked instantly. If the browser cannot be opened it falls back to the console flow below.
 
 One codebase for both kinds of install:
   * source install (app.py next to this file): started by update_and_run.bat, replaces code files;
@@ -21,6 +29,7 @@ Options (for testing):  --dry-run   show what would happen, change nothing, do n
                         --from-zip FILE   use a local release zip instead of downloading
                         --no-start  do not start the app afterwards
                         --check     only check and print the versions
+                        --console   no setup page: update and start in this window (the old behaviour)
 """
 import argparse
 import datetime
@@ -28,13 +37,20 @@ import hashlib
 import io
 import json
 import os
+import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -94,6 +110,11 @@ def log(msg, show=True):
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(stamp + "  " + str(msg).strip() + "\n")
     except OSError:
+        pass
+    try:
+        LOG_BUF.append(stamp[11:] + "  " + str(msg).strip())
+        del LOG_BUF[:-300]
+    except Exception:
         pass
 
 
@@ -455,9 +476,10 @@ def asset_reachable(url, timeout):
         return str(e), None
 
 
-def download_asset(url, dst, size, sha, timeout=30):
-    """Stream url to dst, checking size and SHA-256. Raises on any problem (dst removed)."""
-    h, got, shown = hashlib.sha256(), 0, 0
+def download_asset(url, dst, size, sha, timeout=30, progress=None):
+    """Stream url to dst, checking size and SHA-256. Raises on any problem (dst removed).
+    progress(got, total) is called a few times a second (setup page); without it a console counter is shown."""
+    h, got, shown, last = hashlib.sha256(), 0, 0, 0.0
     req = urllib.request.Request(url, headers=UA)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r, open(dst, "wb") as f:
@@ -468,10 +490,16 @@ def download_asset(url, dst, size, sha, timeout=30):
                 f.write(chunk)
                 h.update(chunk)
                 got += len(chunk)
-                if size and got - shown >= 5 * 1024 * 1024:
+                if progress:
+                    now = time.time()
+                    if now - last >= 0.3:
+                        last = now
+                        progress(got, int(size or 0))
+                elif size and got - shown >= 5 * 1024 * 1024:
                     shown = got
                     print("  downloading... %d of %d MB" % (got // 1048576, size // 1048576), end="\r", flush=True)
-        print(" " * 60, end="\r")
+        if not progress:
+            print(" " * 60, end="\r")
         if size and got != int(size):
             raise ValueError("download is %d bytes, expected %d" % (got, int(size)))
         if sha and h.hexdigest().lower() != str(sha).lower():
@@ -488,23 +516,28 @@ def download_asset(url, dst, size, sha, timeout=30):
 def exe_update(args, settings, manifest, new):
     exe_info = manifest.get("exe") or {}
     tag = manifest.get("tag") or ("v" + new)
+    notes = [str(x) for x in (manifest.get("notes") or [])]
     variant, why = detect_variant(settings)
     asset = (exe_info.get("assets") or {}).get(variant)
     log("Program type: NovelPolisher.exe %s (%s)" % ("with the Listen tab" if variant == "listen" else "without the Listen tab", why))
     if not asset or not asset.get("name") or not asset.get("sha256"):
         log("This version has no ready-made NovelPolisher.exe yet - update skipped for now.")
+        U("skip", "Version %s has no ready-made program file yet - starting the version you have." % new)
         return
     url = asset_url(settings, tag, asset["name"])
     t = float(settings.get("timeout_seconds", 6))
+    U("running", "Preparing version %s ..." % new, lines=notes)
     # the release's prompts.json (small zip of the tagged source)
     try:
         release = read_release(download_zip(settings, manifest))
     except Exception as e:
         log("%s. Starting the version you have." % e)
+        U("error", "Could not download the update (%s) - starting the version you have." % short(e), lines=notes)
         return
     got = release.get("VERSION", b"").decode("utf-8", "replace").strip()
     if got and parse_version(got) != parse_version(new):
         log("The download is version %s, not %s (GitHub may still be updating) - update cancelled for now." % (got, new))
+        U("error", "GitHub is still updating (it has %s, expected %s) - try again in a few minutes." % (got, new), lines=notes)
         return
     prompts = None
     if "prompts.json" in release:
@@ -536,12 +569,20 @@ def exe_update(args, settings, manifest, new):
         return
 
     dl = APP_DIR / (EXE_NAME + ".download")
+    size = int(asset.get("size", 0))
+
+    def prog(got_, total_):
+        set_step("update", status="running", progress=(got_ / float(total_)) if total_ else None,
+                 detail="Downloading %s: %s of %s" % (asset["name"], fmt_bytes(got_), fmt_bytes(total_ or got_)))
     try:
         log("Downloading %s ..." % asset["name"])
-        download_asset(url, dl, int(asset.get("size", 0)), asset["sha256"])
+        U("running", "Downloading %s ..." % asset["name"], progress=0.0, lines=notes)
+        download_asset(url, dl, size, asset["sha256"], progress=prog if GUI["on"] else None)
         log("Download OK, SHA-256 checked.")
+        U("running", "Download OK, checked. Installing ...", lines=notes)
     except Exception as e:
         log("Could not download the new program (%s). Starting the version you have." % e)
+        U("error", "Could not download the new program (%s) - starting the version you have." % short(e), lines=notes)
         return
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -577,8 +618,10 @@ def exe_update(args, settings, manifest, new):
         except OSError:
             pass
         log("UPDATE FAILED - your old version was put back and still works.")
+        U("error", "The update failed - your old version was put back and still works.", lines=notes)
         return
     log("UPDATE OK - Novel Polisher is now version %s." % new)
+    U("ok", "Updated to version %s. Backup of the old files: %s" % (new, bk.name), lines=notes)
     if self_update:
         update_self(settings, tag, upd)
 
@@ -639,8 +682,749 @@ def wait_enter():
         pass
 
 
+# ---------------------------------------------------------------- setup page (one launcher for everything)
+# Steps: Ollama -> language model -> voice files -> update -> start. The page polls /api/status.
+FALLBACK_MODEL = "hf.co/mradermacher/Huihui-Mistral-Small-3.2-24B-Instruct-2506-abliterated-llamacppfixed-i1-GGUF:i1-Q4_K_S"
+OLLAMA_DOWNLOAD = "https://ollama.com/download"
+VOICE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+VOICE_SIZES = {"kokoro-v1.0.onnx": 325532387, "kokoro-v1.0.int8.onnx": 92361271, "voices-v1.0.bin": 28214398}
+STEP_DEFS = [("ollama", "Ollama"), ("model", "Language model"), ("voice", "Voice files (Listen tab)"),
+             ("update", "Novel Polisher update"), ("start", "Start Novel Polisher")]
+ACTIONS = {"start_ollama", "skip_ollama", "pull_model", "skip_model", "cancel_pull", "voice_retry", "voice_skip",
+           "update_install", "update_skip", "update_always"}
+GUI = {"on": False, "token": "", "done": threading.Event()}
+_ST_LOCK = threading.RLock()
+LOG_BUF = []
+STATE = {"steps": [{"id": i, "title": t, "status": "pending", "detail": "", "progress": None, "buttons": [], "links": [], "lines": []}
+                   for i, t in STEP_DEFS], "ready_url": None}
+
+
+def set_step(sid, **kw):
+    with _ST_LOCK:
+        for s in STATE["steps"]:
+            if s["id"] == sid:
+                s.update(kw)
+                return
+
+
+def step(sid, status, detail="", **kw):
+    """Set a step's whole state (buttons, links, lines and progress reset unless given)."""
+    kw.setdefault("buttons", [])
+    kw.setdefault("links", [])
+    kw.setdefault("lines", [])
+    kw.setdefault("progress", None)
+    set_step(sid, status=status, detail=detail, **kw)
+
+
+def U(status, detail="", **kw):
+    step("update", status, detail, **kw)
+
+
+def snapshot():
+    with _ST_LOCK:
+        return {"steps": json.loads(json.dumps(STATE["steps"])), "ready_url": STATE["ready_url"], "log": LOG_BUF[-80:],
+                "version": current_version(), "folder": str(APP_DIR)}
+
+
+class Actions:
+    """Button clicks from the page, picked up by the step that is waiting for them."""
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.pending = set()
+
+    def post(self, name):
+        with self.cv:
+            self.pending.add(name)
+            self.cv.notify_all()
+
+    def clear(self, names=None):
+        with self.cv:
+            if names is None:
+                self.pending.clear()
+            else:
+                self.pending.difference_update(names)
+
+    def take(self, names):
+        with self.cv:
+            for n in names:
+                if n in self.pending:
+                    self.pending.discard(n)
+                    return n
+        return None
+
+    def wait(self, names, timeout=None):
+        end = None if timeout is None else time.time() + timeout
+        with self.cv:
+            while True:
+                for n in names:
+                    if n in self.pending:
+                        self.pending.discard(n)
+                        return n
+                left = None if end is None else end - time.time()
+                if left is not None and left <= 0:
+                    return None
+                self.cv.wait(1.0 if left is None else min(left, 1.0))
+
+
+ACT = Actions()
+
+
+def fmt_bytes(n):
+    n = float(n)
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return ("%.0f %s" if u in ("B", "KB") else "%.1f %s") % (n, u)
+        n /= 1024.0
+
+
+def short(e, n=160):
+    s = str(e).strip().replace("\n", " ")
+    return s if len(s) <= n else s[:n - 1] + "..."
+
+
+# ---- page + tiny server
+PAGE_HTML = r"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Novel Polisher - Setup</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#12141a;color:#e6e8ee;font:15px/1.5 "Segoe UI",system-ui,sans-serif;display:flex;justify-content:center;padding:44px 16px}
+.wrap{width:100%;max-width:720px}
+h1{font-size:23px;margin:0 0 4px;font-weight:600;letter-spacing:.2px}
+.sub{color:#8b93a7;margin-bottom:26px;font-size:13px}
+.step{background:#1a1d26;border:1px solid #272b38;border-radius:12px;padding:14px 16px;margin-bottom:10px;display:flex;gap:14px;align-items:flex-start}
+.ico{flex:0 0 28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;background:#262a37;color:#8b93a7}
+.ok .ico{background:#1f6f43;color:#d9ffe9}
+.error .ico{background:#7a2630;color:#ffe3e6}
+.wait .ico{background:#7a5a15;color:#fff1cc}
+.skip .ico{background:#2c3040;color:#9aa2b8}
+.running .ico{background:none;border:3px solid #2b3550;border-top-color:#6ea8ff;animation:s .9s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+.body{flex:1;min-width:0}
+.t{font-weight:600}
+.d{color:#aab1c4;margin-top:2px;overflow-wrap:anywhere}
+.error .d{color:#ffb4bc}
+.lines div{color:#8b93a7;font-size:13px;margin-top:3px;overflow-wrap:anywhere}
+.bar{height:8px;background:#262a37;border-radius:6px;margin-top:10px;overflow:hidden}
+.bar i{display:block;height:100%;background:#4f8cff;width:0;transition:width .3s}
+.btns{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+button,a.btn{font:inherit;font-size:14px;border-radius:8px;padding:7px 14px;border:1px solid #3a4160;background:#232838;color:#e6e8ee;cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,a.btn:hover{background:#2c3247}
+.primary{background:#3d6fe0;border-color:#3d6fe0;color:#fff}
+.primary:hover{background:#4a7bef}
+.ghost{background:none}
+details{margin-top:18px;color:#8b93a7;font-size:13px}
+pre{background:#0f1116;border:1px solid #232734;border-radius:8px;padding:10px;max-height:240px;overflow:auto;white-space:pre-wrap;color:#a9b0c3;font-size:12px}
+.foot{margin-top:18px;color:#6c7488;font-size:12px}
+</style></head><body><div class="wrap">
+<h1>Novel Polisher</h1>
+<div class="sub" id="sub">Setting things up...</div>
+<div id="steps"></div>
+<details><summary>Details</summary><pre id="log"></pre></details>
+<div class="foot" id="foot">You can keep this tab open; it continues by itself.</div>
+</div>
+<script>
+var TOKEN="__TOKEN__";
+var els={}, sigs={}, done=false, fails=0;
+var ICON={ok:"\u2713",error:"\u2715",wait:"!",skip:"\u2013",pending:"",running:""};
+function post(path,obj){obj.token=TOKEN;return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)});}
+function mk(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
+function build(s,box){
+  var body=box.querySelector(".body");
+  body.textContent="";
+  body.appendChild(mk("div","t",s.title));
+  body.appendChild(mk("div","d",s.detail));
+  var lines=mk("div","lines");
+  (s.lines||[]).forEach(function(l){lines.appendChild(mk("div","",l));});
+  body.appendChild(lines);
+  if(s.progress!==null&&s.progress!==undefined){var b=mk("div","bar");b.appendChild(document.createElement("i"));body.appendChild(b);}
+  var btns=mk("div","btns");
+  (s.links||[]).forEach(function(l){var a=mk("a","btn primary",l.label);a.href=l.url;a.target="_blank";a.rel="noopener";btns.appendChild(a);});
+  (s.buttons||[]).forEach(function(bt){var b=mk("button",bt.kind||"",bt.label);b.onclick=function(){b.disabled=true;post("/api/action",{action:bt.id});};btns.appendChild(b);});
+  if(btns.childNodes.length)body.appendChild(btns);
+}
+function render(st){
+  var host=document.getElementById("steps");
+  st.steps.forEach(function(s){
+    var box=els[s.id];
+    if(!box){box=mk("div","step");box.appendChild(mk("div","ico"));box.appendChild(mk("div","body"));host.appendChild(box);els[s.id]=box;}
+    box.className="step "+s.status;
+    box.querySelector(".ico").textContent=ICON[s.status]||"";
+    var sig=JSON.stringify([s.title,s.status,s.buttons,s.links,s.lines,s.progress===null||s.progress===undefined,s.detail&&s.progress===null?s.detail:""]);
+    if(sigs[s.id]!==sig){sigs[s.id]=sig;build(s,box);}
+    var d=box.querySelector(".d");if(d&&d.textContent!==s.detail)d.textContent=s.detail;
+    var bar=box.querySelector(".bar i");if(bar&&s.progress!==null&&s.progress!==undefined)bar.style.width=Math.max(0,Math.min(100,s.progress*100))+"%";
+  });
+  document.getElementById("sub").textContent="Version "+st.version+"  \u00b7  "+st.folder;
+  var lg=document.getElementById("log");var txt=st.log.join("\n");if(lg.textContent!==txt){var atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-20;lg.textContent=txt;if(atEnd)lg.scrollTop=lg.scrollHeight;}
+  if(st.ready_url&&!done){done=true;document.getElementById("foot").textContent="Opening Novel Polisher...";
+    setTimeout(function(){post("/api/done",{}).then(function(){location.href=st.ready_url;},function(){location.href=st.ready_url;});},1200);}
+}
+function tick(){
+  if(done)return;
+  fetch("/api/status",{cache:"no-store"}).then(function(r){return r.json();}).then(function(st){fails=0;render(st);}).catch(function(){
+    fails++;if(fails>5)document.getElementById("foot").textContent="The setup program was closed. You can close this tab.";});
+}
+tick();setInterval(tick,700);
+<\/script></body></html>"""
+
+
+class SetupHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a):
+        pass
+
+    def _host_ok(self):
+        return self.headers.get("Host", "").rsplit(":", 1)[0] in ("127.0.0.1", "localhost")
+
+    def _send(self, code, body, ctype):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden", "text/plain")
+        path = self.path.split("?")[0]
+        if path == "/":
+            return self._send(200, PAGE_HTML.replace("__TOKEN__", GUI["token"]), "text/html; charset=utf-8")
+        if path == "/api/status":
+            return self._send(200, json.dumps(snapshot()), "application/json")
+        self._send(404, "not found", "text/plain")
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden", "text/plain")
+        try:
+            n = min(int(self.headers.get("Content-Length", "0") or 0), 4096)
+            data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except (ValueError, OSError):
+            return self._send(400, "bad request", "text/plain")
+        if not isinstance(data, dict) or data.get("token") != GUI["token"]:
+            return self._send(403, "forbidden", "text/plain")
+        path = self.path.split("?")[0]
+        if path == "/api/action" and data.get("action") in ACTIONS:
+            ACT.post(data["action"])
+            return self._send(200, "{}", "application/json")
+        if path == "/api/done":
+            GUI["done"].set()
+            return self._send(200, "{}", "application/json")
+        self._send(404, "not found", "text/plain")
+
+
+# ---- 1. Ollama
+def is_local_url(url):
+    host = urllib.parse.urlparse(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def ollama_tags(url, timeout=2.5):
+    data = json.loads(http_get(url.rstrip("/") + "/api/tags", timeout, 8 * 1024 * 1024).decode("utf-8-sig"))
+    return [str(m.get("name") or m.get("model")) for m in (data.get("models") or []) if isinstance(m, dict)]
+
+
+def find_ollama_exe():
+    cands = []
+    la = os.environ.get("LOCALAPPDATA")
+    if la:
+        cands.append(Path(la) / "Programs" / "Ollama" / "ollama.exe")
+    for env in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(env):
+            cands.append(Path(os.environ[env]) / "Ollama" / "ollama.exe")
+    w = shutil.which("ollama")
+    if w:
+        cands.append(Path(w))
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def start_ollama(exe):
+    """Start the Ollama tray app (or 'ollama serve') without a window. Returns an error text or ''."""
+    app_exe = exe.with_name("ollama app.exe")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        if app_exe.is_file():
+            subprocess.Popen([str(app_exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
+        else:
+            subprocess.Popen([str(exe), "serve"], cwd=str(exe.parent), creationflags=flags, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return ""
+    except OSError as e:
+        return str(e)
+
+
+def step_ollama(url):
+    step("ollama", "running", "Looking for Ollama at %s ..." % url)
+    local = is_local_url(url)
+    first = True
+    while True:
+        try:
+            tags = ollama_tags(url)
+            step("ollama", "ok", "Ollama is running.")
+            log("Ollama is running (%s, %d model(s) installed)." % (url, len(tags)), show=first)
+            return tags
+        except Exception:
+            pass
+        exe = find_ollama_exe() if local else None
+        buttons = [{"id": "skip_ollama", "label": "Start Novel Polisher anyway", "kind": "ghost"}]
+        if exe:
+            buttons.insert(0, {"id": "start_ollama", "label": "Start Ollama", "kind": "primary"})
+            step("ollama", "wait", "Ollama is installed but not running.", buttons=buttons,
+                 lines=["Click \"Start Ollama\" (or open Ollama from the Start menu). This page continues by itself."])
+        elif local:
+            step("ollama", "wait", "Ollama is not installed yet.", buttons=buttons,
+                 links=[{"label": "Download Ollama", "url": OLLAMA_DOWNLOAD}],
+                 lines=["1. Click \"Download Ollama\" and run the installer.",
+                        "2. When it finishes, Ollama starts by itself (or open it from the Start menu).",
+                        "3. Come back to this page - it notices within a few seconds."])
+        else:
+            step("ollama", "wait", "Cannot reach Ollama at %s." % url, buttons=buttons,
+                 lines=["Check that the computer running Ollama is on, or fix the address in the polisher's settings."])
+        if first:
+            log("Ollama is not reachable at %s - waiting for it (the setup page explains what to do)." % url)
+            first = False
+        a = ACT.wait(["start_ollama", "skip_ollama"], timeout=3)
+        if a == "skip_ollama":
+            step("ollama", "skip", "Skipped - Ollama is needed before anything can be polished.")
+            return None
+        if a == "start_ollama" and exe:
+            err = start_ollama(exe)
+            if err:
+                log("Could not start Ollama: %s" % err)
+            step("ollama", "running", "Starting Ollama ...")
+            time.sleep(4)
+
+
+# ---- 2. language model
+def configured_ollama(settings):
+    """The Ollama address and model the polisher is set up to use, and where that came from."""
+    url, defaults = "http://127.0.0.1:11434", {}
+    try:
+        defaults = json.loads(read_text(APP_DIR / "prompts.json", "{}")).get("defaults") or {}
+    except (ValueError, AttributeError):
+        defaults = {}
+    if defaults.get("ollama_url"):
+        url = str(defaults["ollama_url"])
+    proj_model = proj_url = ""
+    try:
+        files = [p / "project.json" for p in (APP_DIR / "projects").iterdir() if (p / "project.json").is_file()]
+        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        for f in files[:5]:
+            s = json.loads(read_text(f, "{}")).get("settings") or {}
+            if str(s.get("model", "")).strip():
+                proj_model, proj_url = str(s["model"]).strip(), str(s.get("ollama_url") or "").strip()
+                break
+    except (OSError, ValueError, AttributeError):
+        pass
+    if str(settings.get("model", "")).strip():
+        model, source = str(settings["model"]).strip(), "set in update_settings.json"
+    elif proj_model:
+        model, source, url = proj_model, "the model of your most recent book", proj_url or url
+    elif os.environ.get("POLISHER_DEFAULT_MODEL"):
+        model, source = os.environ["POLISHER_DEFAULT_MODEL"].strip(), "POLISHER_DEFAULT_MODEL"
+    elif str(defaults.get("model", "")).strip():
+        model, source = str(defaults["model"]).strip(), "the default in prompts.json"
+    else:
+        model, source = FALLBACK_MODEL, "Novel Polisher's built-in default for new books"
+    if str(settings.get("ollama_url", "")).strip():
+        url = str(settings["ollama_url"]).strip()
+    return {"url": url, "model": model, "source": source}
+
+
+def model_installed(name, installed):
+    n = name.strip().lower()
+    withtag = n if ":" in n.rsplit("/", 1)[-1] else n + ":latest"
+    have = {i.strip().lower() for i in installed}
+    return n in have or withtag in have
+
+
+def model_download_size(name, timeout=8):
+    """Total size of a model from its registry manifest (Ollama library or hf.co); None if unknown."""
+    try:
+        last = name.rsplit("/", 1)[-1]
+        repo, tag = name.rsplit(":", 1) if ":" in last else (name, "latest")
+        parts = repo.split("/")
+        if len(parts) == 1:
+            host, path = "registry.ollama.ai", "library/" + parts[0]
+        elif len(parts) == 2:
+            host, path = "registry.ollama.ai", repo
+        else:
+            host, path = parts[0], "/".join(parts[1:])
+        req = urllib.request.Request("https://%s/v2/%s/manifests/%s" % (host, path, tag),
+                                     headers=dict(UA, Accept="application/vnd.docker.distribution.manifest.v2+json"))
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read(2 * 1024 * 1024).decode("utf-8"))
+        total = sum(int(l.get("size", 0)) for l in data.get("layers", [])) + int((data.get("config") or {}).get("size", 0))
+        return total or None
+    except Exception:
+        return None
+
+
+def pull_model(url, model, known_size):
+    """Pull through Ollama's API with progress. Returns True, 'cancelled' or an error text."""
+    body = json.dumps({"model": model, "name": model, "stream": True}).encode("utf-8")
+    layers, t0, last_ui, attempts = {}, time.time(), 0.0, 0
+    base_done = 0
+    while True:
+        req = urllib.request.Request(url.rstrip("/") + "/api/pull", data=body, headers=dict(UA, **{"Content-Type": "application/json"}))
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                for raw in r:
+                    if ACT.take(["cancel_pull"]):
+                        return "cancelled"
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        msg = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if msg.get("error"):
+                        return str(msg["error"])
+                    if msg.get("digest") and msg.get("total"):
+                        layers[msg["digest"]] = (int(msg["total"]), int(msg.get("completed", 0)))
+                    status = str(msg.get("status", ""))
+                    if status == "success":
+                        return True
+                    now = time.time()
+                    if now - last_ui >= 0.4:
+                        last_ui = now
+                        tot = sum(t for t, _ in layers.values())
+                        done = sum(c for _, c in layers.values())
+                        tot = max(tot, known_size or 0)
+                        if tot and layers:
+                            speed = max(done - base_done, 0) / max(now - t0, 0.1)
+                            set_step("model", status="running", progress=min(done / float(tot), 1.0), buttons=[{"id": "cancel_pull", "label": "Cancel", "kind": "ghost"}],
+                                     detail="Downloading %s: %s of %s  (%s/s)" % (model.rsplit("/", 1)[-1], fmt_bytes(done), fmt_bytes(tot), fmt_bytes(speed)))
+                        else:
+                            set_step("model", status="running", progress=None, buttons=[{"id": "cancel_pull", "label": "Cancel", "kind": "ghost"}],
+                                     detail=status[:80] or "Starting the download ...")
+            return "the download stopped early"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            attempts += 1
+            if attempts >= 4:
+                return "connection problem: %s" % short(e)
+            set_step("model", status="running", detail="Connection problem - trying again (%d/3) ..." % attempts)
+            time.sleep(3)
+            base_done = sum(c for _, c in layers.values())
+            t0 = time.time()
+
+
+def step_model(settings, cfg, tags):
+    if tags is None:
+        step("model", "skip", "Needs Ollama first.")
+        return
+    model = cfg["model"]
+    step("model", "running", "Checking %s ..." % model)
+    tags = tags or []
+    try:
+        tags = ollama_tags(cfg["url"])
+    except Exception:
+        pass
+    if model_installed(model, tags):
+        step("model", "ok", "%s is installed." % model)
+        log("Model %s is installed (%s)." % (model, cfg["source"]), show=False)
+        return
+    size = model_download_size(model)
+    size_txt = fmt_bytes(size) if size else "a large download (several GB)"
+    log("Model %s is not installed (%s). Download size: %s." % (model, cfg["source"], size_txt))
+    auto = settings.get("auto_download_model") is True
+    while True:
+        if not auto:
+            step("model", "wait", "The model %s is not installed yet." % model,
+                 lines=["Download size: %s. It is stored once and used by all your books." % size_txt,
+                        "Chosen because: %s." % cfg["source"],
+                        "You can also skip this and pick another model in the polisher's settings."],
+                 buttons=[{"id": "pull_model", "label": "Download (%s)" % (fmt_bytes(size) if size else "large"), "kind": "primary"},
+                          {"id": "skip_model", "label": "Skip for now", "kind": "ghost"}])
+            ACT.clear(["pull_model", "skip_model", "cancel_pull"])
+            a = ACT.wait(["pull_model", "skip_model"])
+            if a == "skip_model":
+                step("model", "skip", "Skipped - choose a model in the polisher's settings.")
+                return
+        auto = False
+        ACT.clear(["cancel_pull"])
+        step("model", "running", "Starting the download of %s ..." % model, progress=0.0,
+             buttons=[{"id": "cancel_pull", "label": "Cancel", "kind": "ghost"}])
+        res = pull_model(cfg["url"], model, size)
+        if res is True:
+            step("model", "ok", "%s is installed." % model)
+            log("Model %s downloaded." % model)
+            return
+        if res == "cancelled":
+            log("Model download cancelled.")
+            step("model", "wait", "Download cancelled. Ollama keeps what was already downloaded.",
+                 buttons=[{"id": "pull_model", "label": "Download again", "kind": "primary"},
+                          {"id": "skip_model", "label": "Skip for now", "kind": "ghost"}])
+            ACT.clear(["pull_model", "skip_model"])
+            a = ACT.wait(["pull_model", "skip_model"])
+            if a == "skip_model":
+                step("model", "skip", "Skipped - choose a model in the polisher's settings.")
+                return
+            continue
+        log("Model download failed: %s" % res)
+        step("model", "error", "The download failed: %s" % short(res),
+             buttons=[{"id": "pull_model", "label": "Retry", "kind": "primary"},
+                      {"id": "skip_model", "label": "Skip for now", "kind": "ghost"}])
+        ACT.clear(["pull_model", "skip_model"])
+        a = ACT.wait(["pull_model", "skip_model"])
+        if a == "skip_model":
+            step("model", "skip", "Skipped - choose a model in the polisher's settings.")
+            return
+
+
+# ---- 3. voice files (Listen tab)
+def voice_file_names(mode):
+    model_file, voices_file = "kokoro-v1.0.onnx", "voices-v1.0.bin"   # what listen.py expects in tts_models
+    if mode == "source":
+        src = read_text(APP_DIR / "listen.py")
+        m1 = re.search(r'^MODEL_FILE\s*=\s*"([^"]+)"', src, re.M)
+        m2 = re.search(r'^VOICES_FILE\s*=\s*"([^"]+)"', src, re.M)
+        model_file = m1.group(1) if m1 else model_file
+        voices_file = m2.group(1) if m2 else voices_file
+    return [model_file, voices_file]
+
+
+def voice_wanted(mode, settings):
+    """(needed, why-not-or-why)"""
+    if mode == "exe":
+        variant, why = detect_variant(settings)
+        return (variant == "listen"), ("this program has the Listen tab" if variant == "listen" else "this program has no Listen tab, so no voice files are needed")
+    if not (APP_DIR / "listen.py").is_file():
+        return False, "this install has no Listen tab"
+    try:
+        import importlib.util
+        if importlib.util.find_spec("kokoro_onnx") is None:
+            return False, "the speech engine (kokoro-onnx) is not installed for this Python, so the Listen tab is off"
+    except (ImportError, ValueError):
+        return False, "the speech engine (kokoro-onnx) is not installed for this Python"
+    return True, "the Listen tab is installed"
+
+
+def download_part(url, dst, size, on_progress):
+    """Download to dst.part (resuming if there is one), check the size, then rename to dst."""
+    dst = Path(dst)
+    part = dst.with_name(dst.name + ".part")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    have = part.stat().st_size if part.is_file() else 0
+    if have > size:
+        part.unlink()
+        have = 0
+    if have < size:
+        headers = dict(UA)
+        if have:
+            headers["Range"] = "bytes=%d-" % have
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+            resume = bool(have) and r.status == 206
+            got = have if resume else 0
+            with open(part, "ab" if resume else "wb") as f:
+                while True:
+                    chunk = r.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+                    on_progress(got)
+    final = part.stat().st_size if part.is_file() else 0
+    if final != size:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise ValueError("the downloaded file is %d bytes, expected %d" % (final, size))
+    os.replace(part, dst)
+
+
+def step_voice(mode, settings):
+    needed, why = voice_wanted(mode, settings)
+    if not needed:
+        step("voice", "skip", "Not needed: %s." % why)
+        return
+    step("voice", "running", "Checking the voice files ...")
+    tdir = APP_DIR / "tts_models"
+    missing = [n for n in voice_file_names(mode) if not ((tdir / n).is_file() and (tdir / n).stat().st_size > 1024 * 1024)]
+    if not missing:
+        step("voice", "ok", "Voice files are installed.")
+        return
+    unknown = [n for n in missing if n not in VOICE_SIZES]
+    if unknown:
+        step("voice", "error", "The program expects %s, which I do not know how to download." % ", ".join(unknown))
+        return
+    total = sum(VOICE_SIZES[n] for n in missing)
+    log("Voice files missing: %s (%s)." % (", ".join(missing), fmt_bytes(total)))
+    while True:
+        try:
+            base = 0
+            for k, n in enumerate(missing):
+                t0 = time.time()
+                last = [0.0]
+
+                def prog(got, n=n, base=base, k=k, t0=t0):
+                    now = time.time()
+                    if now - last[0] < 0.4:
+                        return
+                    last[0] = now
+                    set_step("voice", status="running", progress=min((base + got) / float(total), 1.0),
+                             detail="Downloading %s (%d of %d): %s of %s" % (n, k + 1, len(missing), fmt_bytes(base + got), fmt_bytes(total)))
+                set_step("voice", status="running", progress=base / float(total), buttons=[], lines=[],
+                         detail="Downloading %s (%d of %d) ..." % (n, k + 1, len(missing)))
+                download_part(VOICE_BASE + n, tdir / n, VOICE_SIZES[n], prog)
+                base += VOICE_SIZES[n]
+            step("voice", "ok", "Voice files downloaded (%s)." % fmt_bytes(total))
+            log("Voice files downloaded to %s." % tdir)
+            return
+        except Exception as e:
+            log("Voice file download failed: %s" % e)
+            step("voice", "error", "The download failed: %s" % short(e),
+                 buttons=[{"id": "voice_retry", "label": "Retry", "kind": "primary"},
+                          {"id": "voice_skip", "label": "Skip for now", "kind": "ghost"}],
+                 lines=["Files come from github.com/thewh1teagle/kokoro-onnx (model-files-v1.0)."])
+            ACT.clear(["voice_retry", "voice_skip"])
+            if ACT.wait(["voice_retry", "voice_skip"]) == "voice_skip":
+                step("voice", "skip", "Skipped - the Listen tab will not work until the voice files are there.")
+                return
+
+
+# ---- 5. start
+def launch_polisher(mode, port, quiet_browser):
+    env = dict(os.environ)
+    env["POLISHER_PORT"] = str(port)
+    if quiet_browser:
+        env["POLISHER_NO_BROWSER"] = "1"     # the setup page opens it, so the program must not open a second tab
+    if mode == "exe":
+        return subprocess.Popen([str(APP_DIR / EXE_NAME)], cwd=str(APP_DIR), env=env,
+                                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    return subprocess.Popen([sys.executable, str(APP_DIR / "app.py")], cwd=str(APP_DIR), env=env)
+
+
+def step_start(mode, port):
+    step("start", "running", "Starting Novel Polisher ...")
+    log("Starting Novel Polisher on port %d ..." % port)
+    try:
+        proc = launch_polisher(mode, port, True)
+    except OSError as e:
+        step("start", "error", "Could not start Novel Polisher: %s" % short(e))
+        log("Could not start Novel Polisher: %s" % e)
+        return None
+    t0 = time.time()
+    while not port_in_use(port):
+        if proc.poll() is not None:
+            step("start", "error", "Novel Polisher closed right after starting (see its window for the reason).")
+            return proc
+        if time.time() - t0 > 180:
+            step("start", "error", "Novel Polisher did not answer on port %d after 3 minutes." % port)
+            return proc
+        time.sleep(0.4)
+    url = "http://127.0.0.1:%d" % port
+    step("start", "ok", "Novel Polisher is running.")
+    with _ST_LOCK:
+        STATE["ready_url"] = url
+    GUI["done"].wait(25)        # let the page switch over before the setup server stops
+    return proc
+
+
+def guarded(sid, fn):
+    try:
+        return fn()
+    except KeyboardInterrupt:
+        raise
+    except Exception as e:
+        log("Problem in step '%s': %s" % (sid, e))
+        step(sid, "error", "Unexpected problem: %s (continuing)" % short(e))
+        return None
+
+
+def run_flow(args, settings, mode, port):
+    cfg = configured_ollama(settings)
+    log("Setup page is running. Model to use: %s (%s)." % (cfg["model"], cfg["source"]), show=False)
+    tags = guarded("ollama", lambda: step_ollama(cfg["url"]))
+    guarded("model", lambda: step_model(settings, cfg, tags))
+    guarded("voice", lambda: step_voice(mode, settings))
+    if settings["mode"] == "off":
+        step("update", "skip", "Update check is off (update_settings.json).")
+    else:
+        try:
+            check_and_update(args, settings)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:      # an updater problem must never stop the app from starting
+            log("Updater problem: %s. Starting the version you have." % e)
+            U("error", "Update problem: %s - starting the version you have." % short(e))
+    return step_start(mode, port)
+
+
+def run_gui(args, settings, mode, port):
+    """Run everything with the setup page. Returns an exit code, or None if the page could not be opened."""
+    srv = None
+    for _ in range(30):
+        try:
+            cand = ThreadingHTTPServer(("127.0.0.1", 0), SetupHandler)
+        except OSError:
+            continue
+        if cand.server_address[1] in (5050, 5051, port):
+            cand.server_close()
+            continue
+        srv = cand
+        break
+    if srv is None:
+        return None
+    GUI["token"] = secrets.token_hex(12)
+    GUI["on"] = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d/" % srv.server_address[1]
+    try:
+        opened = webbrowser.open(url)
+    except Exception:
+        opened = False
+    if not opened:
+        GUI["on"] = False
+        srv.shutdown()
+        srv.server_close()
+        return None
+    print("Setup page: %s   (keep this window open; it closes by itself when Novel Polisher has started)" % url)
+    proc = None
+    try:
+        proc = run_flow(args, settings, mode, port)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        GUI["on"] = False
+        srv.shutdown()
+        srv.server_close()
+    if proc is None:
+        return 1
+    if mode == "exe":
+        if proc.poll() is not None and not port_in_use(port):
+            wait_enter()
+        return 0
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        return 0
+
+
 # ---------------------------------------------------------------- main flow
-def ask_user(new_version):
+def ask_user(new_version, cur="", notes=None):
+    if GUI["on"]:
+        step("update", "wait", "Version %s is available (you have %s)." % (new_version, cur or "?"), lines=list(notes or []),
+             buttons=[{"id": "update_install", "label": "Install", "kind": "primary"},
+                      {"id": "update_skip", "label": "Not now", "kind": "ghost"},
+                      {"id": "update_always", "label": "Always install updates", "kind": "ghost"}])
+        ACT.clear(["update_install", "update_skip", "update_always"])
+        a = ACT.wait(["update_install", "update_skip", "update_always"])
+        if a == "update_always":
+            save_mode("auto")
+            log("Updates will now install automatically (update_settings.json: mode = auto).")
+            return True
+        return a == "update_install"
     try:
         ans = input("Install version %s now? [Y]es / [N]o / [A]lways install updates automatically: " % new_version)
     except (EOFError, KeyboardInterrupt):
@@ -657,6 +1441,7 @@ def ask_user(new_version):
 def check_and_update(args, settings):
     cur = current_version()
     log("Novel Polisher %s (%s install) - checking for updates..." % (cur, install_mode()))
+    U("running", "Checking GitHub for a newer version ...")
     release = None
     if args.from_zip:
         release = read_release(Path(args.from_zip).read_bytes())
@@ -670,20 +1455,25 @@ def check_and_update(args, settings):
             manifest = fetch_manifest(settings)
         except Exception as e:
             log("Could not check for updates (%s). Starting the version you have." % e)
+            U("skip", "Could not reach GitHub (%s) - starting the version you have (%s)." % (short(e, 80), cur))
             return
     new = str(manifest.get("version", "0.0.0")).strip()
     if parse_version(new) <= parse_version(cur):
         log("You have the newest version (%s)." % cur)
+        U("ok", "You have the newest version (%s)." % cur)
         return
+    notes = [str(x) for x in (manifest.get("notes") or [])]
     log("")
     log("A new version is available: %s  (you have %s)" % (new, cur))
-    for line in manifest.get("notes", []) or []:
-        log("  - " + str(line))
+    for line in notes:
+        log("  - " + line)
     if args.check:
         return
-    if not args.dry_run and settings["mode"] == "ask" and not ask_user(new):
+    if not args.dry_run and settings["mode"] == "ask" and not ask_user(new, cur, notes):
         log("Update skipped. Starting the version you have.")
+        U("skip", "Update to %s skipped - starting the version you have (%s)." % (new, cur), lines=notes)
         return
+    U("running", "Updating to version %s ..." % new, lines=notes)
     if install_mode() == "exe":
         exe_update(args, settings, manifest, new)
         return
@@ -692,13 +1482,16 @@ def check_and_update(args, settings):
             release = read_release(download_zip(settings, manifest))
         except Exception as e:
             log("%s. Starting the version you have." % e)
+            U("error", "Could not download the update (%s) - starting the version you have." % short(e), lines=notes)
             return
     got = release.get("VERSION", b"").decode("utf-8", "replace").strip()
     if not ("app.py" in release and "polisher.py" in release):
         log("The downloaded file does not look like Novel Polisher - update cancelled.")
+        U("error", "The downloaded file does not look like Novel Polisher - update cancelled.", lines=notes)
         return
     if got and parse_version(got) != parse_version(new):
         log("The download is version %s, not %s (GitHub may still be updating) - update cancelled for now." % (got, new))
+        U("error", "GitHub is still updating (it has %s, expected %s) - try again in a few minutes." % (got, new), lines=notes)
         return
     plan = make_plan(release)
     log("")
@@ -709,8 +1502,10 @@ def check_and_update(args, settings):
         return
     if apply_update(release, plan, new):
         log("UPDATE OK - Novel Polisher is now version %s." % new)
+        U("ok", "Updated to version %s." % new, lines=notes)
     else:
         log("UPDATE FAILED - your old version was put back and still works.")
+        U("error", "The update failed - your old version was put back and still works.", lines=notes)
 
 
 def start_app():
@@ -724,11 +1519,12 @@ def start_app():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Novel Polisher launcher and updater")
+    ap = argparse.ArgumentParser(description="Novel Polisher launcher: setup page (Ollama, model, voice files), updates, start")
     ap.add_argument("--dry-run", action="store_true", help="show what an update would change; change nothing, do not start the app")
     ap.add_argument("--from-zip", metavar="FILE", help="use a local release zip instead of downloading from GitHub")
     ap.add_argument("--no-start", action="store_true", help="do not start Novel Polisher afterwards")
     ap.add_argument("--check", action="store_true", help="only check for a newer version")
+    ap.add_argument("--console", action="store_true", help="no setup page: only update and start, in this window (old behaviour)")
     ap.add_argument("--dir", metavar="FOLDER", help="the Novel Polisher folder to update (default: this program's folder)")
     args = ap.parse_args()
     if args.dir:
@@ -744,16 +1540,20 @@ def main():
     port = int(os.environ.get("POLISHER_PORT", "5050") or 5050)
     if port_in_use(port) and not (args.dry_run or args.check):
         log("Novel Polisher already seems to be open (port %d is in use), so nothing is updated or started now." % port)
-        if mode == "exe":
-            try:
-                import webbrowser
-                webbrowser.open("http://127.0.0.1:%d" % port)
-                log("Opened it in the browser. Close its black window first if you want to update.")
-                import time
+        try:
+            webbrowser.open("http://127.0.0.1:%d" % port)
+            log("Opened it in the browser. Close its black window first if you want to update.")
+            if FROZEN:
                 time.sleep(4)
-            except Exception:
-                pass
+        except Exception:
+            pass
         return 1
+    # the setup page is the normal way; the flags below are for testing and keep the old console behaviour
+    if not (args.dry_run or args.check or args.from_zip or args.no_start or args.console):
+        rc = run_gui(args, settings, mode, port)
+        if rc is not None:
+            return rc
+        log("The browser could not be opened - continuing in this window instead.")
     log_size = LOG_PATH.stat().st_size if LOG_PATH.is_file() else 0   # to see later whether an update ran
     if settings["mode"] == "off" and not (args.dry_run or args.check or args.from_zip):
         log("Update check is off (update_settings.json).")
@@ -765,7 +1565,7 @@ def main():
     has_voice = (APP_DIR / "tts_models" / "kokoro-v1.0.onnx").exists()
     if not has_voice and ((APP_DIR / "listen.py").exists() if mode == "source" else detect_variant(settings)[0] == "listen"):
         log("Note: the Listen tab's voice model (tts_models\\kokoro-v1.0.onnx + voices-v1.0.bin) is not installed. "
-            "It is a separate one-time download and is not part of the updates.")
+            "Start without --console to download it from the setup page.")
     if args.dry_run or args.check or args.no_start:
         return 0
     if mode == "exe":

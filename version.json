@@ -1,11 +1,10 @@
 {
-  "version": "1.1.0",
-  "tag": "v1.1.0",
+  "version": "1.2.0",
+  "tag": "v1.2.0",
   "released": "2026-12-14",
   "notes": [
-    "Characters whose gender changes during a story: per-chapter pronouns in the glossary (new button in the glossary editor).",
-    "The auto-glossary can spot a transformation or reveal and suggests it for you to accept or dismiss.",
-    "Stories without a gender change are polished exactly as before."
+    "All-in-one launcher: setup page for Ollama, model and voice files",
+    "Updater.exe (and update_and_run.bat) now opens a setup page that checks Ollama, the language model and the Listen voice files, then updates and starts Novel Polisher."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",

@@ -22,14 +22,22 @@ Then open <http://127.0.0.1:5050> in your browser. If `listen_env` exists next t
 
 Books, progress, glossaries and settings are saved in `projects/`, uploaded EPUBs in `uploads/`, and exported EPUBs in `exports/`. These folders are created automatically and are not part of this repository. Prompts and default settings live in `prompts.json`.
 
-## Updates
+## Updates and the launcher
 
-Start the app with **update_and_run.bat** instead of run.bat. It checks this repository for a newer version (no login needed, a few seconds at most, and it simply starts the app if you are offline), shows what is new, and installs it before starting Novel Polisher.
+Start the app with **update_and_run.bat** (or **Updater.exe** for the portable version) instead of run.bat. It opens a small setup page in your browser that goes through these steps, ticking each one off (steps that already pass take no time):
+
+1. **Ollama**: checks that Ollama is running. If it is not installed, the page links to the [Ollama download](https://ollama.com/download) and continues by itself once it is running. If it is installed but not running, a button starts it.
+2. **Language model**: finds the model the polisher is set up to use (the model of your most recent book, otherwise the default for new books) and, if Ollama does not have it, shows its download size and downloads it with a progress bar when you click Download.
+3. **Voice files** (Listen tab only): if `tts_models/kokoro-v1.0.onnx` and `voices-v1.0.bin` are missing, they are downloaded from the official [kokoro-onnx release](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0) (about 350 MB).
+4. **Update**: checks this repository for a newer version (no login needed; if you are offline it simply continues), shows what is new, and installs it.
+5. **Start**: starts Novel Polisher and sends the page to it.
+
+If the browser cannot be opened, or you start the updater with `--console`, it works in the console window instead (update and start only).
 
 - Only the program's code files are replaced. Books, progress, glossaries and settings (projects/, uploads/, exports/), the voice model (tts_models/) and listen_env/ are never touched.
 - The old files are backed up first in `_backups/update_<version>_<time>/`.
 - Your own edits to `prompts.json` are kept: the updater compares it with the copy that shipped with your version (kept in `_update_base/`) and only takes over text you never changed, plus new sections.
-- `update_settings.json` (created on first start): `"mode": "ask"` asks first (default), `"auto"` installs without asking, `"off"` never checks.
+- `update_settings.json` (created on first start): `"mode": "ask"` asks first (default), `"auto"` installs without asking, `"off"` never checks. Optional: `"model"` (the model to check for), `"auto_download_model": true` (download a missing model without the click).
 - Everything is logged in `updater.log`.
 
 For maintainers: bump `VERSION` and `version.json` (version, tag, notes), commit, tag `v<version>`, and push both the branch and the tag.

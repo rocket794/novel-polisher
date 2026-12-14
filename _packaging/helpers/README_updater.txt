@@ -16,11 +16,14 @@ SETUP (once)
 EVERY DAY
 ---------
 Double-click "Novel Polisher" on the Desktop as before.
-- Normally it just opens Novel Polisher (the check takes a second; without internet it simply starts).
-- When a new version is out, a small black window shows what is new and asks:
-      Install version x.y.z now? [Y]es / [N]o / [A]lways
-  Press Y (or Enter). It downloads the new program, checks it, keeps a backup, and opens Novel Polisher.
-  A = never ask again, always install updates automatically.
+A page opens in your browser and checks, one by one (each gets a green tick):
+- Ollama: it must be installed and running. If it is missing, the page has a button to download it and carries on by itself when it is ready.
+- The language model: if it is not downloaded yet, the page shows how big it is (several GB) and a Download button, then a progress bar.
+- Voice files (only for the version with the Listen tab): downloaded once, about 350 MB, with a progress bar.
+- Updates: when a new version is out, the page shows what is new with the buttons Install / Not now / Always install updates.
+  It downloads the new program, checks it, keeps a backup, and opens Novel Polisher.
+When everything is ticked the page switches to Novel Polisher by itself. The next times this takes a second.
+Without internet it just starts (the update check is skipped).
 
 GOOD TO KNOW
 ------------
@@ -29,3 +32,4 @@ GOOD TO KNOW
 - update_settings.json (appears after the first start): "mode" can be "ask", "auto" or "off".
 - updater.log shows what the updater did.
 - If Novel Polisher is already open, the shortcut just opens it in the browser and does not update.
+- Keep the small black window open while using Novel Polisher (closing it stops the program).

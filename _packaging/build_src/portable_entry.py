@@ -61,7 +61,7 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     url = "http://127.0.0.1:%d" % port
-    if FROZEN:
+    if FROZEN and not os.environ.get("POLISHER_NO_BROWSER"):      # the launcher's setup page opens the browser itself
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     _say("Novel Polisher is running at %s \u2014 keep this window open while polishing. Close this window to stop." % url)
     A.app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

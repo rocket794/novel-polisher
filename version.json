@@ -1,8 +1,10 @@
 {
-  "version": "1.0.0",
-  "tag": "v1.0.0",
+  "version": "1.1.0",
+  "tag": "v1.1.0",
   "released": "2026-12-14",
   "notes": [
-    "First version with the auto-updating launcher (update_and_run.bat)."
+    "Characters whose gender changes during a story: per-chapter pronouns in the glossary (new button in the glossary editor).",
+    "The auto-glossary can spot a transformation or reveal and suggests it for you to accept or dismiss.",
+    "Stories without a gender change are polished exactly as before."
   ]
 }

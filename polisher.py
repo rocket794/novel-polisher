@@ -223,22 +223,136 @@ def empty_glossary():
     return {"characters": [], "terms": []}
 
 
-def glossary_summary(gl, settings):
+# ---- gender timeline: a character's gender/pronouns can change during the story (transformation, reveal)
+# gender/pronouns on the entry are the BASE (valid before the first change); "gender_changes" is a list of
+# {"from_chapter", "gender", "pronouns", "note", "auto"} sorted by chapter. Entries without it work exactly as before.
+GT_GENDERS = ("male", "female", "nonbinary", "other")
+GT_SYNONYMS = {"male": "male", "man": "male", "boy": "male", "m": "male", "female": "female", "woman": "female",
+               "girl": "female", "f": "female", "nonbinary": "nonbinary", "non-binary": "nonbinary", "neutral": "nonbinary",
+               "enby": "nonbinary", "other": "other"}
+GT_DEFAULT_PRONOUNS = {"male": "he/him", "female": "she/her", "nonbinary": "they/them"}
+GT_FLIP_GAP = 5      # a change back to the previous gender sooner than this many chapters after a change is ignored
+GT_MAX_AUTO = 8      # most automatic changes recorded for one character
+GT_DEFAULTS = {
+    "rule": "NOTE: some characters below change gender during the story (marked in their line). For them use exactly the pronouns given for THIS chapter and never 'correct' them back to an earlier gender; this overrides any instruction about fixing pronouns.",
+    "at_change": "{old_gender} until {until}; becomes {new_gender} in THIS chapter: {old_pronouns} before the change, {new_pronouns} from the change on; mixed pronouns around the change can be correct",
+    "after_change": "formerly {old_gender}, changed in chapter {from_chapter}; always {new_pronouns} now",
+    "extract_rule": "Optional gender change: add a \"gender_change\" object to a character ONLY when THIS chapter clearly and explicitly shows that the character's body or gender really changes (a transformation, body swap, curse, rebirth as the other sex) or plainly reveals that the character's gender is not what the story said before (for example a disguise is removed). Shape: {\"gender\": \"male|female|nonbinary|other\", \"pronouns\": \"he/him|she/her|they/them\", \"kind\": \"transformation|reveal\", \"in_this_chapter\": true, \"evidence\": \"short quote or phrase from this chapter that shows it\"}. Never use it for machine-translation pronoun mistakes, for a character who is merely mistaken for or called the other gender, for a disguise that is still in place, for dreams, jokes, hypotheticals or events only mentioned from long ago, or to correct a gender you misjudged (use the normal gender field for that). If nothing like that happens in this chapter, leave gender_change out.",
+}
+
+
+def _gt_text(prompts, key):
+    sec = (prompts or {}).get("gender_timeline")
+    v = sec.get(key) if isinstance(sec, dict) else None
+    return v if isinstance(v, str) else GT_DEFAULTS[key]
+
+
+def _norm_gender(g):
+    g = re.sub(r"\s+", " ", str(g or "").strip().lower())
+    return GT_SYNONYMS.get(g, "")
+
+
+def _norm_pron(p, gender):
+    p = re.sub(r"\s+", "", str(p or "").strip().lower())[:30]
+    return p or GT_DEFAULT_PRONOUNS.get(gender, "")
+
+
+def clean_gender_changes(lst):
+    """Valid timeline entries only, one per chapter (the last one wins), sorted by chapter."""
+    out = {}
+    for x in lst if isinstance(lst, list) else []:
+        if not isinstance(x, dict):
+            continue
+        try:
+            fc = int(x.get("from_chapter"))
+        except (TypeError, ValueError):
+            continue
+        g = _norm_gender(x.get("gender"))
+        if fc < 1 or not g:
+            continue
+        e = {"from_chapter": fc, "gender": g, "pronouns": _norm_pron(x.get("pronouns"), g)}
+        if str(x.get("note") or "").strip():
+            e["note"] = str(x["note"]).strip()[:160]
+        if x.get("auto") is True:
+            e["auto"] = True
+        out[fc] = e
+    return [out[k] for k in sorted(out)]
+
+
+def _clean_pending(lst):
+    out, seen = [], set()
+    for e in clean_gender_changes(lst):
+        k = "%d:%s" % (e["from_chapter"], e["gender"])
+        if k not in seen:
+            seen.add(k)
+            e.pop("auto", None)
+            out.append(e)
+    return out[:6]
+
+
+def _clean_dismissed(lst):
+    out = []
+    for k in lst if isinstance(lst, list) else []:
+        k = str(k or "").strip().lower()
+        if re.fullmatch(r"\d{1,6}:[a-z]{1,12}", k) and k not in out:
+            out.append(k)
+    return out[-60:]
+
+
+def gender_state(c, chapter=None):
+    """(current, previous, change) valid for a chapter. current/previous are {"gender","pronouns"};
+    change is the timeline entry in force (None before the first change). chapter=None means the latest state."""
+    cur = {"gender": str(c.get("gender") or "").strip(), "pronouns": str(c.get("pronouns") or "").strip()}
+    prev, hit = None, None
+    for ch in clean_gender_changes(c.get("gender_changes")):
+        if chapter is not None and ch["from_chapter"] > chapter:
+            break
+        prev, cur, hit = cur, {"gender": ch["gender"], "pronouns": ch["pronouns"]}, ch
+    return cur, prev, hit
+
+
+def _pron_of(s):
+    pr = (s.get("pronouns") or "").strip()
+    return pr or GT_DEFAULT_PRONOUNS.get(_norm_gender(s.get("gender")), "")
+
+
+def _gender_note(c, chapter, prompts):
+    cur, prev, hit = gender_state(c, chapter)
+    if not hit:
+        return ""
+    old = prev or {}
+    vals = {"old_gender": (old.get("gender") or "").strip() or "a different gender", "new_gender": hit["gender"],
+            "old_pronouns": _pron_of(old) or "the earlier pronouns", "new_pronouns": _pron_of(cur) or "the new pronouns",
+            "from_chapter": hit["from_chapter"],
+            "until": ("chapter %d" % (hit["from_chapter"] - 1)) if hit["from_chapter"] > 1 else "the change"}
+    key = "at_change" if (chapter is not None and hit["from_chapter"] == chapter) else "after_change"
+    return fill(_gt_text(prompts, key), vals).strip()
+
+
+def glossary_summary(gl, settings, chapter=None, prompts=None, rule=True):
+    """Glossary lines for a prompt. chapter = the chapter being polished: characters whose gender changes get the
+    pronouns valid for THAT chapter (an early chapter keeps the old gender). chapter=None gives the latest state."""
     maxc = int(settings.get("glossary_inject_max_characters", 60))
     maxt = int(settings.get("glossary_inject_max_terms", 60))
     order = lambda c: (0 if not c.get("auto") else 1, -int(c.get("seen", 1) or 1))
-    chars = sorted(gl.get("characters", []), key=order)[:maxc]
+    corder = lambda c: (0 if c.get("gender_changes") else 1,) + order(c)
+    chars = sorted(gl.get("characters", []), key=corder)[:maxc]
     terms = sorted(gl.get("terms", []), key=order)[:maxt]
-    lines = []
+    lines, changing = [], False
     for c in chars:
         bits = [(c.get("name") or "").strip()]
-        pr = (c.get("pronouns") or "").strip() or ({"male": "he/him", "female": "she/her"}.get((c.get("gender") or "").lower(), ""))
+        cur, _prev, _hit = gender_state(c, chapter)
+        pr = _pron_of(cur)
         if pr:
             bits.append(pr)
         if (c.get("target") or "").strip():
             bits.append("call: " + c["target"].strip())
         if (c.get("notes") or "").strip():
             bits.append(c["notes"].strip()[:120])
+        gnote = _gender_note(c, chapter, prompts)
+        if gnote:
+            bits.append(gnote)
+            changing = True
         if bits[0]:
             lines.append("- " + " | ".join(bits))
     for t in terms:
@@ -247,6 +361,10 @@ def glossary_summary(gl, settings):
             if (t.get("notes") or "").strip():
                 s += " (" + t["notes"].strip()[:100] + ")"
             lines.append(s)
+    if rule and changing:
+        r = _gt_text(prompts, "rule").strip()
+        if r:
+            lines.insert(0, r)
     return "\n".join(lines)
 
 
@@ -254,8 +372,61 @@ def _key(s):
     return re.sub(r"\s+", " ", (s or "").strip().lower())
 
 
+def _record_gender_change(e, gc, chapter):
+    """Apply a gender_change reported by the extraction for this chapter. Auto entries get a timeline entry;
+    user-edited entries only get a pending suggestion. Returns 1 if something was stored, else 0.
+    Guards: the report must be a clear transformation/reveal in THIS chapter with evidence, the character must
+    already have a known gender it really differs from, reports older than the latest recorded change are ignored,
+    and a swing back to the previous gender right after a change is ignored."""
+    if not isinstance(gc, dict) or chapter is None:
+        return 0
+    try:
+        ch = int(chapter)
+    except (TypeError, ValueError):
+        return 0
+    if ch < 1 or str(gc.get("kind") or "").strip().lower() not in ("transformation", "reveal"):
+        return 0
+    if str(gc.get("in_this_chapter")).strip().lower() not in ("true", "yes", "1"):
+        return 0
+    evidence = re.sub(r"\s+", " ", str(gc.get("evidence") or "").strip())
+    g = _norm_gender(gc.get("gender"))
+    if len(evidence) < 8 or not g:
+        return 0
+    pron = _norm_pron(gc.get("pronouns"), g)
+    if g in GT_DEFAULT_PRONOUNS and pron != GT_DEFAULT_PRONOUNS[g] and g != "nonbinary":
+        pron = GT_DEFAULT_PRONOUNS[g]  # pronouns that contradict the gender are noise
+    changes = clean_gender_changes(e.get("gender_changes"))
+    cur, _prev, _hit = gender_state(e, ch)
+    cur_g = _norm_gender(cur.get("gender"))
+    if not cur_g or cur_g == g:
+        return 0  # no known gender to change from, or no real change (also repolishing the change chapter)
+    if changes:
+        last = changes[-1]
+        if ch <= last["from_chapter"]:
+            return 0  # older than (or the same chapter as) the latest recorded change
+        before = gender_state(e, last["from_chapter"] - 1)[0]
+        if g == _norm_gender(before.get("gender")) and ch - last["from_chapter"] < GT_FLIP_GAP:
+            return 0  # flip-flop
+    entry = {"from_chapter": ch, "gender": g, "pronouns": pron, "note": evidence[:160]}
+    if e.get("auto"):
+        if sum(1 for x in changes if x.get("auto")) >= GT_MAX_AUTO:
+            return 0
+        entry["auto"] = True
+        e["gender_changes"] = clean_gender_changes(changes + [entry])
+        return 1
+    key = "%d:%s" % (ch, g)
+    pend = _clean_pending(e.get("gender_pending"))
+    if key in _clean_dismissed(e.get("gender_dismissed")) or any("%d:%s" % (p["from_chapter"], p["gender"]) == key for p in pend):
+        return 0
+    if len(pend) >= 6:
+        return 0
+    e["gender_pending"] = pend + [entry]
+    return 1
+
+
 def merge_glossary(gl, found, chapter_num):
-    """Merge auto-extracted entries without overwriting user-edited ones. Returns the number of new entries."""
+    """Merge auto-extracted entries without overwriting user-edited ones. Returns the number of new entries
+    plus the number of gender changes / suggestions stored (so a caller saves when it is above 0)."""
     added = 0
     by_name = {_key(c.get("name")): c for c in gl.setdefault("characters", [])}
     for c in (found or {}).get("characters", []) or []:
@@ -273,6 +444,7 @@ def merge_glossary(gl, found, chapter_num):
                     v = str(c.get(f) or "").strip()
                     if v and (not (e.get(f) or "").strip() or (e.get(f) or "").lower() == "unknown"):
                         e[f] = v[:200]
+            added += _record_gender_change(e, c.get("gender_change"), chapter_num)
             continue
         e = {"name": name, "gender": str(c.get("gender") or "").strip()[:20], "pronouns": str(c.get("pronouns") or "").strip()[:30],
              "notes": str(c.get("notes") or "").strip()[:200], "auto": True, "first_ch": chapter_num, "seen": 1}
@@ -351,11 +523,28 @@ def load_glossary(slug):
     return gl
 
 
-def save_glossary(slug, gl):
+def save_glossary(slug, gl, machine=False):
+    """Write glossary.json. machine=True is for the auto-glossary worker; any other caller is the user, so an auto
+    entry whose gender timeline was changed becomes the user's own entry (the model then only suggests changes)."""
     clean = empty_glossary()
+    old_tl = {}
+    if not machine:
+        for oc in (read_json(pdir(slug) / "glossary.json", {}) or {}).get("characters", []) or []:
+            if isinstance(oc, dict):
+                old_tl[_key(oc.get("name"))] = clean_gender_changes(oc.get("gender_changes"))
     for c in gl.get("characters", []) or []:
         if isinstance(c, dict) and str(c.get("name") or "").strip():
-            clean["characters"].append({k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "first_ch", "seen") if c.get(k) not in (None, "")})
+            e = {k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "first_ch", "seen") if c.get(k) not in (None, "")}
+            gc, gp, gd = clean_gender_changes(c.get("gender_changes")), _clean_pending(c.get("gender_pending")), _clean_dismissed(c.get("gender_dismissed"))
+            if gc:
+                e["gender_changes"] = gc
+            if gp:
+                e["gender_pending"] = gp
+            if gd:
+                e["gender_dismissed"] = gd
+            if not machine and e.get("auto") and gc != old_tl.get(_key(c.get("name")), []):
+                e["auto"] = False
+            clean["characters"].append(e)
     for t in gl.get("terms", []) or []:
         if isinstance(t, dict) and str(t.get("source") or "").strip():
             clean["terms"].append({k: t.get(k) for k in ("source", "target", "notes", "auto", "first_ch", "seen") if t.get(k) not in (None, "")})
@@ -496,11 +685,11 @@ def chapter_view(slug, num):
 
 # ---------------------------------------------------------------- prompt building
 
-def _ctx(settings, gl, prompts):
+def _ctx(settings, gl, prompts, chapter=None, rule=True):
     modes, names = prompts.get("modes", {}), prompts.get("name_styles", {})
     mode = modes.get(settings.get("mode")) or next(iter(modes.values()), {"instructions": ""})
     ns = names.get(settings.get("name_style")) or next(iter(names.values()), {"instructions": ""})
-    gsum = glossary_summary(gl, settings)
+    gsum = glossary_summary(gl, settings, chapter, prompts, rule)
     return {"mode_instructions": mode.get("instructions", ""), "name_instructions": ns.get("instructions", ""),
             "glossary": gsum or "(empty)", "glossary_raw": gsum}
 
@@ -509,9 +698,9 @@ def _gblock(section, c):
     return fill(section.get("glossary_block", "\nGLOSSARY:\n{glossary}\n"), c) if c["glossary_raw"] else ""
 
 
-def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part, parts, prev_tail):
+def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part, parts, prev_tail, chapter_num=None):
     sec = prompts.get("polish", {})
-    c = _ctx(settings, gl, prompts)
+    c = _ctx(settings, gl, prompts, chapter_num)
     custom = (settings.get("custom_instructions") or "").strip()
     c["glossary_block"] = _gblock(sec, c)
     c["custom_block"] = fill(sec.get("custom_block", ""), {"custom": custom}) if custom else ""
@@ -570,7 +759,7 @@ def strip_book_title(title, book_title):
     return t.strip(" :-\u2013\u2014")
 
 
-def polish_title(settings, prompts, gl, raw_title, book_title=""):
+def polish_title(settings, prompts, gl, raw_title, book_title="", chapter_num=None):
     raw = strip_book_title(raw_title, book_title)
     bare = strip_book_title(epub_io.bare_title(raw), book_title)
     if not bare:
@@ -578,7 +767,7 @@ def polish_title(settings, prompts, gl, raw_title, book_title=""):
     if not bare:
         return ""
     sec = prompts.get("title", {})
-    c = _ctx(settings, gl, prompts)
+    c = _ctx(settings, gl, prompts, chapter_num)
     c["glossary_block"] = _gblock(prompts.get("polish", {}), c)
     try:
         out, _r = ollama_chat(settings, fill(sec.get("system", ""), c),
@@ -591,14 +780,18 @@ def polish_title(settings, prompts, gl, raw_title, book_title=""):
     return out if 0 < len(out) <= 150 else bare
 
 
-def extract_glossary(settings, prompts, gl, chapter_title, text):
+def extract_glossary(settings, prompts, gl, chapter_title, text, chapter_num=None):
     sec = prompts.get("glossary", {})
-    c = _ctx(settings, gl, prompts)
+    c = _ctx(settings, gl, prompts, chapter_num, rule=False)
     n = int(settings.get("glossary_source_chars", 9000))
     vals = {"glossary": c["glossary"], "chapter_title": chapter_title, "text": text[:n], "name_instructions": c["name_instructions"]}
+    system = fill(sec.get("system", ""), vals)
+    extra = _gt_text(prompts, "extract_rule").strip()
+    if extra:
+        system = system + "\n" + extra
     for attempt in range(2):
         try:
-            out, _r = ollama_chat(settings, fill(sec.get("system", ""), vals), fill(sec.get("user", "{text}"), vals), fmt="json", temperature=0.1)
+            out, _r = ollama_chat(settings, system, fill(sec.get("user", "{text}"), vals), fmt="json", temperature=0.1)
         except Exception:
             continue
         obj = _parse_json_obj(out)
@@ -673,12 +866,12 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
     raw_title = ch.get("title") or ""
     if settings.get("auto_glossary"):
         _set(current_part="glossary")
-        found = extract_glossary(settings, prompts, gl, raw_title, src)
+        found = extract_glossary(settings, prompts, gl, raw_title, src, num)
         if found:
             with _LOCK:
                 gl2 = load_glossary(slug)  # re-read so a user edit made meanwhile wins
                 if merge_glossary(gl2, found, num):
-                    save_glossary(slug, gl2)
+                    save_glossary(slug, gl2, machine=True)
                 gl = gl2
     chunks = chunk_text(src, settings.get("chunk_words", 1400))
     out_parts, prev_tail = [], ""
@@ -687,7 +880,7 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
         if chunk.strip() == epub_io.SCENE_BREAK:
             out_parts.append(chunk)
             continue
-        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk, i, len(chunks), prev_tail)
+        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk, i, len(chunks), prev_tail, num)
         out_parts.append(pol)
         tail = [p for p in split_paragraphs(pol) if p != epub_io.SCENE_BREAK][-2:]
         prev_tail = "\n\n".join(tail)[-800:]
@@ -695,7 +888,7 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
     ptitle = ""
     if settings.get("polish_titles"):
         _set(current_part="title")
-        ptitle = polish_title(settings, prompts, gl, raw_title, book_title)
+        ptitle = polish_title(settings, prompts, gl, raw_title, book_title, num)
     write_text(pol_path(slug, num), text)
     return text, ptitle
 

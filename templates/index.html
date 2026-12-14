@@ -71,6 +71,24 @@ dialog { background:var(--panel); color:var(--text); border:1px solid var(--line
 dialog::backdrop { background:rgba(0,0,0,.6); }
 </style>
 <link rel="stylesheet" href="/listen/static/listen_tab.css">
+<style id="gt-style">
+/* gender timeline (glossary editor) */
+#gchars td:last-child { white-space:nowrap; }
+.gtbtn { padding:3px 7px; margin-right:4px; color:var(--dim); }
+.gtbtn.has { border-color:var(--acc); color:var(--acc); }
+.gtbtn.pend { border-color:var(--warn); color:var(--warn); }
+.gtbox { margin-top:6px; padding:8px 10px; background:#15181d; border:1px solid var(--line); border-radius:6px; }
+.gthead { margin-bottom:4px; font-size:13px; }
+.gthead.gtwarn { color:var(--warn); margin-top:8px; }
+.gtrow { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:4px 0; }
+.gtrow input.gtn { width:80px; }
+.gtrow input.gtp { width:130px; }
+.gtrow select { width:auto; }
+.gtauto { font-size:11px; color:var(--dim); border:1px solid var(--line); border-radius:10px; padding:0 7px; }
+.gtnote { font-size:12px; font-style:italic; }
+.gtpend { padding:4px 6px; border:1px dashed #5a4a1e; border-radius:6px; }
+.gtadd { margin-top:4px; }
+</style>
 </head>
 <body>
 <header>
@@ -428,5 +446,151 @@ $("btnExport").onclick = function () {
 loadPresets().then(loadModels).then(function () { return loadProjects(); }).catch(function (e) { banner(e.message); });
 </script>
 <script src="/listen/static/listen_tab.js"></script>
+<script id="gt-script">
+/* gender timeline (glossary editor): per-character gender changes during the story */
+(function () {
+  if (window.__gtUi || typeof window.gRow !== "function" || typeof window.collectGlossary !== "function") return;
+  window.__gtUi = true;
+  var GENDERS = ["male", "female", "nonbinary", "other"];
+  var DEFPR = { male: "he/him", female: "she/her", nonbinary: "they/them", other: "" };
+  function mk(tag, cls, txt) { var e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; }
+  function copyList(a) {
+    return (a || []).filter(Boolean).map(function (x) {
+      return { from_chapter: parseInt(x.from_chapter, 10) || "", gender: x.gender || "female", pronouns: x.pronouns || "", note: x.note || "", auto: !!x.auto };
+    });
+  }
+  function gtSync(tr) {
+    var box = tr._gtbox;
+    if (!box || !box._built) return;
+    var out = [];
+    [].forEach.call(box.querySelectorAll(".gtrow[data-kind=change]"), function (r) {
+      var n = parseInt(r.querySelector(".gtn").value, 10);
+      if (!(n >= 1)) return;
+      out.push({ from_chapter: n, gender: r.querySelector(".gtg").value, pronouns: r.querySelector(".gtp").value.trim(), note: r._note || "", auto: !!r._auto });
+    });
+    tr._tl.changes = out;
+  }
+  function gtButton(tr) {
+    gtSync(tr);
+    var n = tr._tl.changes.length, p = tr._tl.pending.length, b = tr._gtbtn;
+    b.textContent = "\u26A5" + (n ? " " + n : "") + (p ? " !" : "");
+    b.className = "gtbtn" + (n ? " has" : "") + (p ? " pend" : "");
+    b.title = "Gender changes during the story" + (n ? " (" + n + " set)" : "") + (p ? " - " + p + " suggestion(s) waiting" : "");
+  }
+  function changeRow(tr, c) {
+    var r = mk("div", "gtrow");
+    r.setAttribute("data-kind", "change");
+    r._note = c.note; r._auto = c.auto;
+    r.appendChild(mk("span", "muted", "From chapter"));
+    var n = mk("input", "gtn"); n.type = "number"; n.min = "1"; n.value = c.from_chapter || "";
+    var g = mk("select", "gtg");
+    GENDERS.forEach(function (x) { var o = mk("option", null, x); o.value = x; g.appendChild(o); });
+    g.value = c.gender || "female";
+    var p = mk("input", "gtp"); p.placeholder = "pronouns"; p.value = c.pronouns || "";
+    g.onchange = function () {
+      var cur = p.value.trim();
+      if (!cur || Object.keys(DEFPR).some(function (k) { return DEFPR[k] === cur; })) p.value = DEFPR[g.value] || "";
+    };
+    r.appendChild(n); r.appendChild(mk("span", "muted", "becomes")); r.appendChild(g); r.appendChild(p);
+    if (c.auto) { var a = mk("span", "gtauto", "found by the model"); if (c.note) a.title = c.note; r.appendChild(a); }
+    else if (c.note) { var t = mk("span", "muted gtnote", "\u201c" + c.note + "\u201d"); r.appendChild(t); }
+    var d = mk("button", "danger", "\u2715"); d.type = "button"; d.title = "Remove this change";
+    d.onclick = function () { r.remove(); gtButton(tr); };
+    r.appendChild(d);
+    return r;
+  }
+  function gtRender(tr) {
+    var box = tr._gtbox, tl = tr._tl;
+    box.innerHTML = ""; box._built = true;
+    var head = mk("div", "gthead");
+    head.appendChild(mk("b", null, "Gender over the story"));
+    head.appendChild(mk("span", "muted", "  The gender and pronouns in the row above apply until the first change listed here. Earlier chapters keep the old gender when re-polished."));
+    box.appendChild(head);
+    tl.changes.forEach(function (c) { box.appendChild(changeRow(tr, c)); });
+    if (!tl.changes.length) box.appendChild(mk("div", "muted", "No changes yet."));
+    var add = mk("button", "gtadd", "+ Add a change"); add.type = "button";
+    add.onclick = function () {
+      gtSync(tr);
+      var last = tl.changes[tl.changes.length - 1];
+      tl.changes.push({ from_chapter: last ? last.from_chapter + 1 : "", gender: "female", pronouns: DEFPR.female, note: "", auto: false });
+      gtRender(tr); gtButton(tr);
+    };
+    box.appendChild(add);
+    if (tl.pending.length) {
+      box.appendChild(mk("div", "gthead gtwarn", "Suggested by the model. This character is yours, so nothing was changed by itself:"));
+      tl.pending.forEach(function (p) {
+        var r = mk("div", "gtrow gtpend");
+        r.appendChild(mk("span", null, "From chapter " + p.from_chapter + ": " + p.gender + (p.pronouns ? " (" + p.pronouns + ")" : "")));
+        if (p.note) r.appendChild(mk("span", "muted gtnote", "\u201c" + p.note + "\u201d"));
+        var ok = mk("button", "green", "Accept"); ok.type = "button";
+        ok.onclick = function () {
+          gtSync(tr);
+          tl.changes.push({ from_chapter: p.from_chapter, gender: p.gender, pronouns: p.pronouns, note: p.note, auto: false });
+          tl.pending = tl.pending.filter(function (x) { return x !== p; });
+          gtRender(tr); gtButton(tr);
+        };
+        var no = mk("button", null, "Dismiss"); no.type = "button";
+        no.onclick = function () {
+          gtSync(tr);
+          tl.pending = tl.pending.filter(function (x) { return x !== p; });
+          tl.dismissed.push(p.from_chapter + ":" + p.gender);
+          gtRender(tr); gtButton(tr);
+        };
+        r.appendChild(ok); r.appendChild(no);
+        box.appendChild(r);
+      });
+    }
+  }
+  var origRow = window.gRow;
+  window.gRow = function (kind, e) {
+    var tr = origRow(kind, e);
+    if (kind !== "c") return tr;
+    e = e || {};
+    tr._tl = { changes: copyList(e.gender_changes), pending: copyList(e.gender_pending), dismissed: (e.gender_dismissed || []).slice() };
+    var box = mk("div", "gtbox");
+    box.style.display = tr._tl.pending.length ? "block" : "none";
+    tr._gtbox = box;
+    tr.querySelector("input[data-k=notes]").parentNode.appendChild(box);
+    var btn = mk("button", "gtbtn", "\u26A5"); btn.type = "button";
+    tr._gtbtn = btn;
+    var del = tr.querySelector(".del");
+    del.parentNode.insertBefore(btn, del);
+    btn.onclick = function () {
+      if (box.style.display === "none") { if (!box._built) gtRender(tr); box.style.display = "block"; }
+      else { gtSync(tr); box.style.display = "none"; }
+    };
+    if (tr._tl.pending.length) gtRender(tr);
+    gtButton(tr);
+    return tr;
+  };
+  function readRow(tr) {
+    var o = Object.assign({}, tr._orig || {});
+    [].forEach.call(tr.querySelectorAll("input[data-k]"), function (i) { o[i.dataset.k] = i.value.trim(); });
+    return o;
+  }
+  window.collectGlossary = function () {
+    var out = { characters: [], terms: [] };
+    [].forEach.call(document.getElementById("gchars").children, function (tr) {
+      var o = readRow(tr);
+      var pr = (o.pronouns || "").toLowerCase();
+      if (pr.indexOf("she") >= 0) o.gender = "female"; else if (pr.indexOf("he") === 0 || pr.indexOf("he/") >= 0) o.gender = "male";
+      if (o.pronouns === "male" || o.pronouns === "female") { o.gender = o.pronouns; o.pronouns = o.gender === "male" ? "he/him" : "she/her"; }
+      if (tr._tl) {
+        gtSync(tr);
+        o.gender_changes = tr._tl.changes.map(function (c) { return { from_chapter: c.from_chapter, gender: c.gender, pronouns: c.pronouns, note: c.note, auto: !!c.auto }; });
+        o.gender_pending = tr._tl.pending.map(function (c) { return { from_chapter: c.from_chapter, gender: c.gender, pronouns: c.pronouns, note: c.note }; });
+        o.gender_dismissed = tr._tl.dismissed.slice();
+      }
+      if (o.name) out.characters.push(o);
+    });
+    [].forEach.call(document.getElementById("gterms").children, function (tr) {
+      var o = readRow(tr);
+      if (o.source) out.terms.push(o);
+    });
+    return out;
+  };
+  if (window.S && window.S.gloss && typeof window.renderGlossary === "function") window.renderGlossary();
+})();
+</script>
 </body>
 </html>

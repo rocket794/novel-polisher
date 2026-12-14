@@ -867,7 +867,7 @@ function tick(){
     fails++;if(fails>5)document.getElementById("foot").textContent="The setup program was closed. You can close this tab.";});
 }
 tick();setInterval(tick,700);
-<\/script></body></html>"""
+</script></body></html>"""
 
 
 class SetupHandler(BaseHTTPRequestHandler):

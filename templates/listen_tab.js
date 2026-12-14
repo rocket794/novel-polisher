@@ -1,0 +1,260 @@
+/* listen_tab.js - Listen tab for Novel Polisher (talks to listen.py). */
+(function () {
+  "use strict";
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+  function jget(url) { return fetch(url).then(function (r) { return r.json(); }); }
+  function jpost(url, body) { return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }).then(function (r) { return r.json(); }); }
+
+  var page = $("listen-page");
+  if (!page) return;
+  page.innerHTML =
+    "<div class='list'><div class='head'><input id='lsSearch' placeholder='Search polished chapters'></div><div id='lsList'></div>" +
+    "<div class='muted' id='lsCount' style='padding:6px 10px;font-size:12px'></div></div>" +
+    "<div class='lsr'><div class='ctl'>" +
+    "<button id='lsPlay'>&#9654; Play</button>" +
+    "<span class='lsnav'><button id='lsPrevCh' title='Previous chapter'>&#9198;</button> <button id='lsPrevP' title='Previous paragraph'>&#9664;</button> " +
+    "<button id='lsNextP' title='Next paragraph'>&#9654;</button> <button id='lsNextCh' title='Next chapter'>&#9197;</button></span>" +
+    "<label>Voice <select id='lsVoice'></select></label>" +
+    "<label>Speed <input id='lsSpeed' type='range' min='0.6' max='1.6' step='0.05'> <span id='lsSpeedV'></span></label>" +
+    "<label>Volume <input id='lsVol' type='range' min='0' max='1' step='0.05'></label>" +
+    "<button id='lsPronBtn'>Name pronunciation</button></div>" +
+    "<div id='lsPron'><div class='muted' style='margin-bottom:6px'>How names are spoken. This only changes the speech, never the chapter text. " +
+    "<label><input type='checkbox' id='lsAuto'> Also say Chinese names from the glossary automatically</label></div>" +
+    "<table><thead><tr><th style='width:35%'>Name in the text</th><th>Say it like</th><th style='width:70px'></th><th style='width:40px'></th></tr></thead><tbody id='lsPronRows'></tbody></table>" +
+    "<button id='lsPronAdd'>Add name</button> <button id='lsPronSuggest' title='Add the glossary names with a suggested spelling'>Add names from glossary</button> " +
+    "<button id='lsPronSave' class='primary'>Save pronunciation</button></div>" +
+    "<div id='lsInfo'>Pick a book at the top, then press Play.</div><div id='lsText'></div></div>";
+
+  var L = { slug: "", chapters: [], state: null, ch: null, paras: [], i: 0, playing: false, audio: new Audio(), cache: {}, token: 0, chCache: {}, auto: [], saveT: null };
+
+  function key(ch, i) { return [L.slug, ch, i, L.state.voice, L.state.speed, L.state.auto_names ? 1 : 0].join("|"); }
+  function audioUrl(ch, i) {
+    return "/api/projects/" + encodeURIComponent(L.slug) + "/listen/audio?ch=" + ch + "&i=" + i + "&voice=" + encodeURIComponent(L.state.voice) +
+      "&speed=" + L.state.speed + "&auto=" + (L.state.auto_names ? 1 : 0);
+  }
+  function getAudio(ch, i) {
+    var k = key(ch, i);
+    if (!L.cache[k]) {
+      L.cache[k] = fetch(audioUrl(ch, i)).then(function (r) {
+        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error(j.error || ("speech failed (HTTP " + r.status + ")")); });
+        return r.blob();
+      }).then(function (b) { return URL.createObjectURL(b); });
+      L.cache[k].catch(function () { delete L.cache[k]; });
+    }
+    return L.cache[k];
+  }
+  function dropCache() {
+    Object.keys(L.cache).forEach(function (k) { L.cache[k].then(function (u) { URL.revokeObjectURL(u); }, function () {}); });
+    L.cache = {};
+  }
+  function trimCache(ch, i) {
+    Object.keys(L.cache).forEach(function (k) {
+      var p = k.split("|"), c = parseInt(p[1], 10), j = parseInt(p[2], 10);
+      if (c !== ch && c !== nextChNum(ch) || (c === ch && j < i - 3)) { L.cache[k].then(function (u) { URL.revokeObjectURL(u); }, function () {}); delete L.cache[k]; }
+    });
+  }
+  function loadChapter(n) {
+    if (!L.chCache[n]) {
+      L.chCache[n] = jget("/api/projects/" + encodeURIComponent(L.slug) + "/listen/chapter/" + n).then(function (j) {
+        if (!j.ok) throw new Error(j.error || "could not load chapter");
+        return j;
+      });
+      L.chCache[n].catch(function () { delete L.chCache[n]; });
+    }
+    return L.chCache[n];
+  }
+  function idxOf(n) { for (var k = 0; k < L.chapters.length; k++) if (L.chapters[k].num === n) return k; return -1; }
+  function nextChNum(n) { var k = idxOf(n); return k >= 0 && k + 1 < L.chapters.length ? L.chapters[k + 1].num : null; }
+  function prevChNum(n) { var k = idxOf(n); return k > 0 ? L.chapters[k - 1].num : null; }
+
+  function info(msg) { $("lsInfo").textContent = msg; }
+  function saveState() {
+    clearTimeout(L.saveT);
+    L.saveT = setTimeout(function () {
+      if (!L.slug) return;
+      jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/state", { ch: L.ch, i: L.i, voice: L.state.voice, speed: L.state.speed, volume: L.state.volume, auto_names: L.state.auto_names });
+    }, 400);
+  }
+  function renderList() {
+    var q = ($("lsSearch").value || "").toLowerCase();
+    var last = L.state && L.state.ch;
+    $("lsList").innerHTML = L.chapters.filter(function (c) { return !q || (c.num + " " + c.title).toLowerCase().indexOf(q) >= 0; }).map(function (c) {
+      return "<div class='ch lsch" + (c.num === L.ch ? " sel" : "") + (c.num === last ? " last" : "") + "' data-n='" + c.num + "'><span class='n'>" + c.num + "</span><span class='t'>" + esc(c.title) + "</span></div>";
+    }).join("") || "<div class='muted' style='padding:10px'>No polished chapters yet.</div>";
+    $("lsCount").textContent = L.chapters.length + " polished chapter(s)";
+  }
+  function renderText() {
+    $("lsText").innerHTML = L.paras.map(function (p, k) { return "<p data-i='" + k + "' class='" + (k === 0 ? "head" : "") + "'>" + esc(p) + "</p>"; }).join("");
+    mark(true);
+  }
+  function mark(jump) {
+    var ps = $("lsText").children;
+    for (var k = 0; k < ps.length; k++) ps[k].classList.toggle("cur", k === L.i);
+    var cur = ps[L.i];
+    if (cur) cur.scrollIntoView({ block: "center", behavior: jump ? "auto" : "smooth" });
+    var c = L.chapters[idxOf(L.ch)];
+    info((c ? "Chapter " + c.num + ": " + c.title : "") + "  \u2014  paragraph " + (L.i + 1) + " of " + L.paras.length + (L.playing ? "" : "  (paused)"));
+  }
+  function openCh(n, i, keepPlaying) {
+    L.token++;
+    var t = L.token;
+    L.audio.pause();
+    return loadChapter(n).then(function (j) {
+      if (t !== L.token) return;
+      L.ch = n; L.paras = j.paras; L.i = Math.max(0, Math.min(i || 0, L.paras.length - 1));
+      renderList(); renderText(); saveState();
+      if (keepPlaying && L.playing) playCurrent();
+    }).catch(function (e) { info(e.message); });
+  }
+  function prefetch() {
+    var ch = L.ch, i = L.i, chain = Promise.resolve(), want = [];
+    for (var k = 1; k <= 3; k++) if (i + k < L.paras.length) want.push([ch, i + k]);
+    var nx = nextChNum(ch);
+    if (nx != null && L.paras.length - i <= 6) {
+      loadChapter(nx).catch(function () {});
+      want.push([nx, 0]); want.push([nx, 1]);
+    }
+    want.forEach(function (w) { chain = chain.then(function () { return getAudio(w[0], w[1]).catch(function () {}); }); });
+    trimCache(ch, i);
+  }
+  function playCurrent() {
+    L.token++;
+    var t = L.token, ch = L.ch, i = L.i;
+    mark(false);
+    saveState();
+    if (!L.audio.src || L.audio.paused) info("Preparing speech\u2026");
+    getAudio(ch, i).then(function (url) {
+      if (t !== L.token || !L.playing) return;
+      L.audio.src = url;
+      L.audio.volume = L.state.volume;
+      mark(false);
+      return L.audio.play().then(prefetch);
+    }).catch(function (e) {
+      if (t !== L.token) return;
+      setPlaying(false);
+      info("Could not speak this paragraph: " + e.message);
+    });
+  }
+  function advance() {
+    if (L.i + 1 < L.paras.length) { L.i++; playCurrent(); return; }
+    var nx = nextChNum(L.ch);
+    if (nx == null) { setPlaying(false); info("That was the last polished chapter. New chapters appear here as soon as they are polished."); return; }
+    openCh(nx, 0, true);
+  }
+  function setPlaying(on) {
+    L.playing = on;
+    $("lsPlay").innerHTML = on ? "&#10074;&#10074; Pause" : "&#9654; Play";
+    $("lsPlay").classList.toggle("playing", on);
+    if (!on) { L.token++; L.audio.pause(); }
+  }
+  L.audio.addEventListener("ended", function () { if (L.playing) advance(); });
+
+  function refreshList() {
+    if (!L.slug) return Promise.resolve();
+    return jget("/api/projects/" + encodeURIComponent(L.slug) + "/listen").then(function (j) {
+      L.chapters = j.chapters || [];
+      if (!L.state) {
+        L.state = j.state;
+        $("lsVoice").value = L.state.voice; $("lsSpeed").value = L.state.speed; $("lsSpeedV").textContent = L.state.speed + "x";
+        $("lsVol").value = L.state.volume; $("lsAuto").checked = !!L.state.auto_names;
+      }
+      if (!j.engine.ok) info(j.engine.error);
+      renderList();
+    });
+  }
+  function openProject(slug) {
+    setPlaying(false); dropCache();
+    L.slug = slug || ""; L.state = null; L.ch = null; L.paras = []; L.chCache = {}; $("lsText").innerHTML = "";
+    if (!L.slug) { $("lsList").innerHTML = ""; info("Pick a book at the top, then press Play."); return; }
+    refreshList().then(function () {
+      var st = L.state;
+      var start = st.ch != null && idxOf(st.ch) >= 0 ? st.ch : (L.chapters[0] ? L.chapters[0].num : null);
+      if (start != null) openCh(start, st.ch === start ? st.i : 0, false).then(function () { if (L.ch) { var el = $("lsList").querySelector(".sel"); if (el) el.scrollIntoView({ block: "center" }); } });
+      else info("No polished chapters yet. Start polishing, and they will appear here.");
+    }).catch(function (e) { info(e.message); });
+  }
+
+  // ---- controls
+  $("lsPlay").onclick = function () {
+    if (!L.slug || L.ch == null) return;
+    if (L.playing) { setPlaying(false); mark(false); saveState(); return; }
+    setPlaying(true); playCurrent();
+  };
+  $("lsNextP").onclick = function () { if (L.ch == null) return; if (L.i + 1 < L.paras.length) { L.i++; L.playing ? playCurrent() : (mark(false), saveState()); } else { var n = nextChNum(L.ch); if (n != null) openCh(n, 0, true); } };
+  $("lsPrevP").onclick = function () { if (L.ch == null) return; if (L.i > 0) { L.i--; L.playing ? playCurrent() : (mark(false), saveState()); } else { var n = prevChNum(L.ch); if (n != null) loadChapter(n).then(function (j) { openCh(n, j.paras.length - 1, true); }); } };
+  $("lsNextCh").onclick = function () { var n = L.ch != null && nextChNum(L.ch); if (n != null && n !== false) openCh(n, 0, true); };
+  $("lsPrevCh").onclick = function () { if (L.ch == null) return; if (L.i > 2) { openCh(L.ch, 0, true); return; } var n = prevChNum(L.ch); if (n != null) openCh(n, 0, true); };
+  $("lsText").onclick = function (ev) { var p = ev.target.closest("p"); if (!p) return; L.i = parseInt(p.dataset.i, 10); if (L.playing) playCurrent(); else { setPlaying(true); playCurrent(); } };
+  $("lsList").onclick = function (ev) { var d = ev.target.closest(".ch"); if (d && d.dataset.n) openCh(parseInt(d.dataset.n, 10), 0, true); };
+  $("lsSearch").oninput = renderList;
+  $("lsVoice").onchange = function () { L.state.voice = this.value; dropCache(); saveState(); if (L.playing) playCurrent(); };
+  $("lsSpeed").oninput = function () { $("lsSpeedV").textContent = this.value + "x"; };
+  $("lsSpeed").onchange = function () { L.state.speed = parseFloat(this.value); dropCache(); saveState(); if (L.playing) playCurrent(); };
+  $("lsVol").oninput = function () { L.state.volume = parseFloat(this.value); L.audio.volume = L.state.volume; saveState(); };
+  $("lsAuto").onchange = function () { L.state.auto_names = this.checked; dropCache(); saveState(); };
+  document.addEventListener("keydown", function (ev) {
+    if (!page.classList.contains("on") || /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
+    if (ev.code === "Space") { ev.preventDefault(); $("lsPlay").click(); }
+    else if (ev.code === "ArrowRight") $("lsNextP").click();
+    else if (ev.code === "ArrowLeft") $("lsPrevP").click();
+  });
+
+  // ---- pronunciation list
+  function pronRow(e) {
+    var tr = document.createElement("tr");
+    tr.innerHTML = "<td><input data-k='name' value='" + esc(e.name) + "'></td><td><input data-k='say' value='" + esc(e.say) + "'></td>" +
+      "<td><button class='try'>Try</button></td><td><button class='del' title='Remove'>&#10005;</button></td>";
+    tr.querySelector(".del").onclick = function () { tr.remove(); };
+    tr.querySelector(".try").onclick = function () {
+      var say = tr.querySelector("[data-k=say]").value || tr.querySelector("[data-k=name]").value;
+      fetch("/api/listen/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: say + ".", voice: L.state ? L.state.voice : "", speed: L.state ? L.state.speed : 1 }) })
+        .then(function (r) { if (!r.ok) throw new Error("preview failed"); return r.blob(); })
+        .then(function (b) { var a = new Audio(URL.createObjectURL(b)); a.volume = L.state ? L.state.volume : 0.9; a.play(); })
+        .catch(function (e) { info(e.message); });
+    };
+    return tr;
+  }
+  function loadPron() {
+    if (!L.slug) return;
+    jget("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation").then(function (j) {
+      L.auto = j.auto || [];
+      var tb = $("lsPronRows"); tb.innerHTML = "";
+      (j.entries || []).forEach(function (e) { tb.appendChild(pronRow(e)); });
+    });
+  }
+  function collectPron() {
+    return [].map.call($("lsPronRows").children, function (tr) { return { name: tr.querySelector("[data-k=name]").value.trim(), say: tr.querySelector("[data-k=say]").value.trim() }; }).filter(function (e) { return e.name; });
+  }
+  $("lsPronBtn").onclick = function () { var on = !$("lsPron").classList.contains("on"); $("lsPron").classList.toggle("on", on); if (on) loadPron(); };
+  $("lsPronAdd").onclick = function () { $("lsPronRows").appendChild(pronRow({ name: "", say: "" })); };
+  $("lsPronSuggest").onclick = function () {
+    var have = {}; collectPron().forEach(function (e) { have[e.name.toLowerCase()] = 1; });
+    var added = 0;
+    L.auto.forEach(function (e) { if (!have[e.name.toLowerCase()]) { $("lsPronRows").appendChild(pronRow(e)); added++; } });
+    info(added ? "Added " + added + " name(s). Press Try to hear them, fix any that sound wrong, then Save." : "No new glossary names to add.");
+  };
+  $("lsPronSave").onclick = function () {
+    jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation", { entries: collectPron() }).then(function (j) {
+      if (!j.ok) throw new Error(j.error || "save failed");
+      dropCache(); info("Pronunciation saved (" + j.entries.length + " names)."); if (L.playing) playCurrent();
+    }).catch(function (e) { info(e.message); });
+  };
+
+  // ---- wiring to the main page
+  jget("/api/listen/status").then(function (j) {
+    $("lsVoice").innerHTML = (j.voices || []).map(function (v) { return "<option value='" + esc(v.id) + "'>" + esc(v.label) + "</option>"; }).join("");
+    if (L.state) $("lsVoice").value = L.state.voice;
+  });
+  var proj = $("project");
+  proj.addEventListener("change", function () { openProject(proj.value); });
+  var seen = proj.value;
+  setInterval(function () {
+    if (proj.value !== seen) { seen = proj.value; if (seen !== L.slug) openProject(seen); }
+    if (L.slug && page.classList.contains("on")) refreshList().catch(function () {});
+  }, 15000);
+  setTimeout(function () { seen = proj.value; if (seen) openProject(seen); }, 1200);
+  [].forEach.call(document.querySelectorAll(".tab"), function (t) {
+    t.addEventListener("click", function () { if (t.dataset.tab === "listen-page") { if (proj.value && proj.value !== L.slug) openProject(proj.value); else refreshList().then(function () { mark(true); }).catch(function () {}); } });
+  });
+})();

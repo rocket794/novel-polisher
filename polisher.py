@@ -1,0 +1,833 @@
+"""polisher.py - Ollama client, per-book resumable project store, background polish worker and glossary (stdlib only)."""
+import json
+import math
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import epub_io
+
+APP_DIR = Path(__file__).resolve().parent
+PROJECTS_DIR = APP_DIR / "projects"
+EXPORTS_DIR = APP_DIR / "exports"
+UPLOADS_DIR = APP_DIR / "uploads"
+PROMPTS_PATH = APP_DIR / "prompts.json"
+
+_LOCK = threading.RLock()
+
+# ---------------------------------------------------------------- Windows-safe file I/O
+
+
+def _retry_io(fn, tries=12):
+    last = None
+    for i in range(tries):
+        try:
+            return fn()
+        except FileNotFoundError:
+            raise
+        except (PermissionError, OSError) as e:
+            last = e
+            time.sleep(min(0.05 * (2 ** i), 0.6))
+    raise last
+
+
+def write_text(path, text):
+    path = Path(path)
+    with _LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            _retry_io(lambda: os.replace(tmp, path))
+        except BaseException:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+
+def read_text(path, default=""):
+    path = Path(path)
+    with _LOCK:
+        if not path.exists():
+            return default
+        def _r():
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        return _retry_io(_r)
+
+
+def write_json(path, obj):
+    write_text(path, json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def read_json(path, default=None):
+    with _LOCK:
+        t = read_text(path, None)
+        if t is None:
+            return default
+        try:
+            return json.loads(t)
+        except ValueError:
+            return default
+
+
+def load_prompts():
+    return read_json(PROMPTS_PATH, {}) or {}
+
+
+def fill(template, values):
+    """Replace {key} for known keys only (leaves JSON braces and unknown keys alone)."""
+    def rep(m):
+        k = m.group(1)
+        return str(values[k]) if k in values else m.group(0)
+    return re.sub(r"\{(\w+)\}", rep, template or "")
+
+
+# ---------------------------------------------------------------- Ollama
+
+def ollama_models(url="http://127.0.0.1:11434", timeout=10):
+    req = urllib.request.Request(url.rstrip("/") + "/api/tags")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    out = []
+    for m in data.get("models", []):
+        out.append({"name": m.get("name") or m.get("model"), "size": m.get("size", 0),
+                    "params": (m.get("details") or {}).get("parameter_size", "")})
+    out.sort(key=lambda x: (x["name"] or "").lower())
+    return out
+
+
+def ollama_chat(settings, system, user, fmt=None, temperature=None):
+    url = (settings.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
+    body = {
+        "model": settings.get("model"),
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "stream": False,
+        "options": {"temperature": float(settings.get("temperature", 0.4) if temperature is None else temperature),
+                    "num_ctx": int(settings.get("num_ctx", 16384))},
+    }
+    if settings.get("keep_alive"):
+        body["keep_alive"] = settings["keep_alive"]
+    if fmt:
+        body["format"] = fmt
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=float(settings.get("timeout_sec", 900))) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    content = ((data.get("message") or {}).get("content") or "")
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I)
+    return content.strip(), data.get("done_reason") or ""
+
+
+# ---------------------------------------------------------------- text helpers
+
+def words(s):
+    return epub_io.text_words(s)
+
+
+def split_paragraphs(text):
+    return [p.strip() for p in re.split(r"\n\s*\n", text or "") if p.strip()]
+
+
+def chunk_text(text, max_words):
+    """Split text on paragraph boundaries into balanced chunks of roughly <= max_words."""
+    paras = split_paragraphs(text)
+    total = sum(words(p) for p in paras)
+    max_words = max(200, int(max_words or 1400))
+    if total <= max_words or len(paras) < 2:
+        return ["\n\n".join(paras)]
+    n = int(math.ceil(total / float(max_words)))
+    target = total / float(n)
+    chunks, cur, cw = [], [], 0
+    for p in paras:
+        pw = words(p)
+        if cur and cw + pw / 2.0 > target and len(chunks) < n - 1:
+            chunks.append(cur)
+            cur, cw = [], 0
+        cur.append(p)
+        cw += pw
+    if cur:
+        chunks.append(cur)
+    out = []
+    for c in chunks:
+        while c and c[0] == epub_io.SCENE_BREAK and out:
+            out[-1].append(c.pop(0))
+        if c:
+            out.append(c)
+    return ["\n\n".join(c) for c in out]
+
+
+ELLIPSIS_LINE_RE = re.compile(r"^[\s.\u2026\u22ef\u00b7]*[\u2026\u22ef.][\s.\u2026\u22ef\u00b7]*$")
+
+
+def is_ellipsis_line(line):
+    """True for a line that is only an ellipsis, e.g. '...', '\u2026', '. . .' (TTS stumbles on these)."""
+    s = (line or "").strip().strip("\"'\u201c\u201d\u2018\u2019").strip()
+    if not s or not ELLIPSIS_LINE_RE.match(s):
+        return False
+    return "\u2026" in s or "\u22ef" in s or s.count(".") >= 3
+
+
+def clean_model_text(text, prompts):
+    t = (text or "").replace("\r\n", "\n").strip()
+    t = "\n".join(ln for ln in t.split("\n") if not is_ellipsis_line(ln))
+    t = re.sub(r"^\s*(<<<SOURCE|SOURCE>>>|<<<|>>>)\s*$", "", t, flags=re.M)
+    t = re.sub(r"^\s*\x60{3}[a-z]*\s*$", "", t, flags=re.M)
+    for pat in prompts.get("strip_preambles", []):
+        try:
+            if pat.startswith("\\n"):
+                t = re.sub(pat, "\n", t, flags=re.I | re.S).strip()
+            else:
+                t = re.sub(pat, "", t, count=1, flags=re.I).strip()
+        except re.error:
+            pass
+    paras = []
+    for p in re.split(r"\n\s*\n", t):
+        p = p.strip()
+        if not p:
+            continue
+        p = re.sub(r"^#{1,6}\s+", "", p)
+        p = re.sub(r"\*\*(.+?)\*\*", r"\g<1>", p)
+        if re.fullmatch(r"\[\[\s*SCENE[_ ]BREAK\s*\]\]", p, flags=re.I) or epub_io.is_scene_line(p):
+            if paras and paras[-1] != epub_io.SCENE_BREAK:
+                paras.append(epub_io.SCENE_BREAK)
+            continue
+        lines = [ln.strip() for ln in p.split("\n") if ln.strip()]
+        if len(lines) > 1 and all(len(ln) < 400 for ln in lines) and sum(1 for ln in lines if ln[:1] in "\"\u201c'") >= 2:
+            paras.extend(lines)
+        else:
+            paras.append(" ".join(lines))
+    while paras and paras[0] == epub_io.SCENE_BREAK:
+        paras.pop(0)
+    while paras and paras[-1] == epub_io.SCENE_BREAK:
+        paras.pop()
+    return "\n\n".join(paras)
+
+
+# ---------------------------------------------------------------- glossary
+
+def empty_glossary():
+    return {"characters": [], "terms": []}
+
+
+def glossary_summary(gl, settings):
+    maxc = int(settings.get("glossary_inject_max_characters", 60))
+    maxt = int(settings.get("glossary_inject_max_terms", 60))
+    order = lambda c: (0 if not c.get("auto") else 1, -int(c.get("seen", 1) or 1))
+    chars = sorted(gl.get("characters", []), key=order)[:maxc]
+    terms = sorted(gl.get("terms", []), key=order)[:maxt]
+    lines = []
+    for c in chars:
+        bits = [(c.get("name") or "").strip()]
+        pr = (c.get("pronouns") or "").strip() or ({"male": "he/him", "female": "she/her"}.get((c.get("gender") or "").lower(), ""))
+        if pr:
+            bits.append(pr)
+        if (c.get("target") or "").strip():
+            bits.append("call: " + c["target"].strip())
+        if (c.get("notes") or "").strip():
+            bits.append(c["notes"].strip()[:120])
+        if bits[0]:
+            lines.append("- " + " | ".join(bits))
+    for t in terms:
+        if (t.get("source") or "").strip():
+            s = "- term: %s -> %s" % (t["source"].strip(), (t.get("target") or t["source"]).strip())
+            if (t.get("notes") or "").strip():
+                s += " (" + t["notes"].strip()[:100] + ")"
+            lines.append(s)
+    return "\n".join(lines)
+
+
+def _key(s):
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+def merge_glossary(gl, found, chapter_num):
+    """Merge auto-extracted entries without overwriting user-edited ones. Returns the number of new entries."""
+    added = 0
+    by_name = {_key(c.get("name")): c for c in gl.setdefault("characters", [])}
+    for c in (found or {}).get("characters", []) or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        if not name or len(name) > 60:
+            continue
+        k = _key(name)
+        if k in by_name:
+            e = by_name[k]
+            e["seen"] = int(e.get("seen", 1) or 1) + 1
+            if e.get("auto"):
+                for f in ("gender", "pronouns", "notes"):
+                    v = str(c.get(f) or "").strip()
+                    if v and (not (e.get(f) or "").strip() or (e.get(f) or "").lower() == "unknown"):
+                        e[f] = v[:200]
+            continue
+        e = {"name": name, "gender": str(c.get("gender") or "").strip()[:20], "pronouns": str(c.get("pronouns") or "").strip()[:30],
+             "notes": str(c.get("notes") or "").strip()[:200], "auto": True, "first_ch": chapter_num, "seen": 1}
+        gl["characters"].append(e)
+        by_name[k] = e
+        added += 1
+    by_src = {_key(t.get("source")): t for t in gl.setdefault("terms", [])}
+    for t in (found or {}).get("terms", []) or []:
+        if not isinstance(t, dict):
+            continue
+        src = str(t.get("source") or "").strip()
+        if not src or len(src) > 80:
+            continue
+        k = _key(src)
+        if k in by_src:
+            by_src[k]["seen"] = int(by_src[k].get("seen", 1) or 1) + 1
+            continue
+        e = {"source": src, "target": str(t.get("target") or "").strip()[:120], "notes": str(t.get("notes") or "").strip()[:200],
+             "auto": True, "first_ch": chapter_num, "seen": 1}
+        gl["terms"].append(e)
+        by_src[k] = e
+        added += 1
+    return added
+
+
+def _parse_json_obj(text):
+    t = (text or "").strip()
+    try:
+        return json.loads(t)
+    except ValueError:
+        m = re.search(r"\{.*\}", t, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except ValueError:
+                return None
+    return None
+
+
+# ---------------------------------------------------------------- project store
+
+def slugify(s):
+    s = re.sub(r"[^\w\s-]", "", (s or "").lower(), flags=re.U)
+    s = re.sub(r"[\s_-]+", "-", s).strip("-")
+    return (s[:60].strip("-") or "book")
+
+
+def pdir(slug):
+    if not re.fullmatch(r"[\w-]+", slug or ""):
+        raise ValueError("bad project id")
+    return PROJECTS_DIR / slug
+
+
+def src_path(slug, num):
+    return pdir(slug) / "chapters" / "src" / ("%04d.txt" % int(num))
+
+
+def pol_path(slug, num):
+    return pdir(slug) / "chapters" / "polished" / ("%04d.txt" % int(num))
+
+
+def load_project(slug):
+    return read_json(pdir(slug) / "project.json")
+
+
+def save_project(slug, proj):
+    write_json(pdir(slug) / "project.json", proj)
+
+
+def load_glossary(slug):
+    gl = read_json(pdir(slug) / "glossary.json", None)
+    if not isinstance(gl, dict):
+        gl = empty_glossary()
+    gl.setdefault("characters", [])
+    gl.setdefault("terms", [])
+    return gl
+
+
+def save_glossary(slug, gl):
+    clean = empty_glossary()
+    for c in gl.get("characters", []) or []:
+        if isinstance(c, dict) and str(c.get("name") or "").strip():
+            clean["characters"].append({k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "first_ch", "seen") if c.get(k) not in (None, "")})
+    for t in gl.get("terms", []) or []:
+        if isinstance(t, dict) and str(t.get("source") or "").strip():
+            clean["terms"].append({k: t.get(k) for k in ("source", "target", "notes", "auto", "first_ch", "seen") if t.get(k) not in (None, "")})
+    write_json(pdir(slug) / "glossary.json", clean)
+    return clean
+
+
+def clear_glossary(slug):
+    """Reset the glossary to empty so auto-glossary rebuilds it cleanly on the next run."""
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before clearing the glossary")
+        return save_glossary(slug, empty_glossary())
+
+
+def default_settings():
+    d = dict(load_prompts().get("defaults", {}))
+    d.setdefault("ollama_url", "http://127.0.0.1:11434")
+    d.setdefault("mode", "full_mtl")
+    d.setdefault("name_style", "keep_names")
+    d.setdefault("chunk_words", 1400)
+    return d
+
+
+def list_projects():
+    out = []
+    with _LOCK:
+        if not PROJECTS_DIR.exists():
+            return out
+        for d in sorted(PROJECTS_DIR.iterdir()):
+            if d.is_dir() and (d / "project.json").exists():
+                p = read_json(d / "project.json", {}) or {}
+                chs = p.get("chapters", [])
+                out.append({"slug": d.name, "title": p.get("title", d.name), "chapters": len(chs),
+                            "done": sum(1 for c in chs if c.get("status") == "done"), "created": p.get("created", "")})
+    return out
+
+
+def create_project(epub_path, original_name=""):
+    prompts = load_prompts()
+    book = epub_io.read_epub(str(epub_path), prompts.get("clutter_patterns"))
+    if not book["chapters"]:
+        raise ValueError("no chapters found in this EPUB")
+    title = book["title"] or Path(original_name or str(epub_path)).stem
+    base = slugify(title)
+    slug, n = base, 2
+    with _LOCK:
+        while pdir(slug).exists():
+            slug = "%s-%d" % (base, n)
+            n += 1
+        d = pdir(slug)
+        (d / "chapters" / "src").mkdir(parents=True, exist_ok=True)
+        (d / "chapters" / "polished").mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copyfile(str(epub_path), str(d / "source.epub"))
+    except OSError:
+        pass
+    chapters = []
+    for i, ch in enumerate(book["chapters"], 1):
+        write_text(src_path(slug, i), ch["text"])
+        chapters.append({"num": i, "title": ch["title"] or ("Chapter %d" % i), "words": ch["words"], "status": "pending"})
+    proj = {"slug": slug, "title": title, "author": book.get("author", ""), "language": book.get("language", "en"),
+            "source_file": original_name or Path(str(epub_path)).name, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "synopsis": book.get("synopsis", ""), "synopsis_polished": "", "settings": default_settings(), "chapters": chapters}
+    save_project(slug, proj)
+    save_glossary(slug, empty_glossary())
+    return slug
+
+
+def delete_project(slug):
+    with _LOCK:
+        if JOB.get("slug") == slug and JOB.get("running"):
+            raise RuntimeError("a job is running on this project; stop it first")
+        for d in (pdir(slug), EXPORTS_DIR / slug):
+            if d.exists():
+                shutil.rmtree(str(d), ignore_errors=True)
+
+
+def update_settings(slug, new):
+    allowed = {"model": str, "mode": str, "name_style": str, "custom_instructions": str, "auto_glossary": bool,
+               "polish_titles": bool, "polish_synopsis": bool, "chunk_words": int, "temperature": float, "num_ctx": int,
+               "timeout_sec": int, "ollama_url": str}
+    prompts = load_prompts()
+    with _LOCK:
+        proj = load_project(slug)
+        if not proj:
+            raise KeyError(slug)
+        s = proj.setdefault("settings", default_settings())
+        for k, typ in allowed.items():
+            if k in new and new[k] is not None:
+                try:
+                    s[k] = bool(new[k]) if typ is bool else typ(new[k])
+                except (TypeError, ValueError):
+                    pass
+        if s.get("mode") not in prompts.get("modes", {}):
+            s["mode"] = next(iter(prompts.get("modes", {"full_mtl": 1})))
+        if s.get("name_style") not in prompts.get("name_styles", {}):
+            s["name_style"] = next(iter(prompts.get("name_styles", {"keep_names": 1})))
+        s["chunk_words"] = max(300, min(int(s.get("chunk_words", 1400)), 6000))
+        try:
+            t = float(s.get("temperature", 0.4))
+        except (TypeError, ValueError):
+            t = 0.4
+        if not math.isfinite(t):
+            t = 0.4
+        s["temperature"] = round(max(0.0, min(t, 1.5)), 3)
+        save_project(slug, proj)
+        return s
+
+
+def set_chapter(slug, num, **fields):
+    with _LOCK:
+        proj = load_project(slug)
+        for c in proj.get("chapters", []):
+            if int(c["num"]) == int(num):
+                c.update(fields)
+                for k in [k for k, v in fields.items() if v is None]:
+                    c.pop(k, None)
+                break
+        save_project(slug, proj)
+
+
+def save_manual_edit(slug, num, text, title=None):
+    write_text(pol_path(slug, num), clean_model_text(text, {}))
+    f = {"status": "done", "edited": True, "error": None}
+    if title is not None and title.strip():
+        f["polished_title"] = epub_io.bare_title(title.strip())
+    set_chapter(slug, num, **f)
+
+
+def chapter_view(slug, num):
+    proj = load_project(slug)
+    ch = next((c for c in proj.get("chapters", []) if int(c["num"]) == int(num)), None)
+    if not ch:
+        raise KeyError(num)
+    return {"chapter": ch, "original": read_text(src_path(slug, num)), "polished": read_text(pol_path(slug, num))}
+
+
+# ---------------------------------------------------------------- prompt building
+
+def _ctx(settings, gl, prompts):
+    modes, names = prompts.get("modes", {}), prompts.get("name_styles", {})
+    mode = modes.get(settings.get("mode")) or next(iter(modes.values()), {"instructions": ""})
+    ns = names.get(settings.get("name_style")) or next(iter(names.values()), {"instructions": ""})
+    gsum = glossary_summary(gl, settings)
+    return {"mode_instructions": mode.get("instructions", ""), "name_instructions": ns.get("instructions", ""),
+            "glossary": gsum or "(empty)", "glossary_raw": gsum}
+
+
+def _gblock(section, c):
+    return fill(section.get("glossary_block", "\nGLOSSARY:\n{glossary}\n"), c) if c["glossary_raw"] else ""
+
+
+def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part, parts, prev_tail):
+    sec = prompts.get("polish", {})
+    c = _ctx(settings, gl, prompts)
+    custom = (settings.get("custom_instructions") or "").strip()
+    c["glossary_block"] = _gblock(sec, c)
+    c["custom_block"] = fill(sec.get("custom_block", ""), {"custom": custom}) if custom else ""
+    system = fill(sec.get("system", ""), c)
+    vals = {"book_title": book_title, "chapter_title": chapter_title, "text": text,
+            "part_info": fill(sec.get("part_info", ""), {"part": part, "parts": parts}) if parts > 1 else "",
+            "context_block": fill(sec.get("context_block", ""), {"prev_tail": prev_tail}) if prev_tail else ""}
+    user = fill(sec.get("user", "{text}"), vals)
+    src_w = max(1, words(text))
+    lo, hi = float(settings.get("min_length_ratio", 0.6)), float(settings.get("max_length_ratio", 2.2))
+    tries = max(1, int(settings.get("max_retries", 3)))
+    last_err = "empty reply"
+    base_temp = float(settings.get("temperature", 0.4))
+    default_temp = float((prompts.get("defaults") or {}).get("temperature", 0.4))
+    mode_cfg = (prompts.get("modes") or {}).get(settings.get("mode"))
+    if abs(base_temp - default_temp) < 1e-9 and isinstance(mode_cfg, dict) and mode_cfg.get("temperature") is not None:
+        try:
+            base_temp = float(mode_cfg["temperature"])
+        except (TypeError, ValueError):
+            pass
+    for attempt in range(tries):
+        temp = base_temp + 0.1 * attempt
+        try:
+            out, reason = ollama_chat(settings, system, user, temperature=min(temp, 1.0))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last_err = "ollama: %s" % e
+            time.sleep(2 + 3 * attempt)
+            continue
+        out = clean_model_text(out, prompts)
+        ow = words(out)
+        if not out:
+            last_err = "empty reply"
+        elif reason == "length":
+            last_err = "reply cut off (context too small?)"
+        elif src_w >= 40 and ow < src_w * lo:
+            last_err = "reply too short (%d of %d words)" % (ow, src_w)
+        elif src_w >= 40 and ow > src_w * hi:
+            last_err = "reply too long (%d of %d words)" % (ow, src_w)
+        else:
+            return out
+    raise RuntimeError(last_err)
+
+
+def strip_book_title(title, book_title):
+    """Remove a leading book title (case-insensitive) plus any separators after it."""
+    t = (title or "").strip()
+    b = (book_title or "").strip()
+    if not t or not b:
+        return t
+    pat = r"^\s*" + r"\s+".join(re.escape(w) for w in b.split()) + r"(?=$|[\s:\uFF1A\-\u2013\u2014|,;.])[\s:\uFF1A\-\u2013\u2014|,;.]*"
+    for _ in range(3):
+        nt = re.sub(pat, "", t, count=1, flags=re.I)
+        if nt == t:
+            break
+        t = nt.strip()
+    return t.strip(" :-\u2013\u2014")
+
+
+def polish_title(settings, prompts, gl, raw_title, book_title=""):
+    raw = strip_book_title(raw_title, book_title)
+    bare = strip_book_title(epub_io.bare_title(raw), book_title)
+    if not bare:
+        bare = epub_io.bare_title(raw) or raw
+    if not bare:
+        return ""
+    sec = prompts.get("title", {})
+    c = _ctx(settings, gl, prompts)
+    c["glossary_block"] = _gblock(prompts.get("polish", {}), c)
+    try:
+        out, _r = ollama_chat(settings, fill(sec.get("system", ""), c),
+                              fill(sec.get("user", "{title}"), {"title": bare, "book_title": book_title or ""}), temperature=0.2)
+    except Exception:
+        return bare
+    out = (out.strip().split("\n") or [""])[0].strip().strip("\"'\u201c\u201d*# ")
+    out = strip_book_title(epub_io.bare_title(out), book_title)
+    out = epub_io.bare_title(strip_book_title(out, book_title))
+    return out if 0 < len(out) <= 150 else bare
+
+
+def extract_glossary(settings, prompts, gl, chapter_title, text):
+    sec = prompts.get("glossary", {})
+    c = _ctx(settings, gl, prompts)
+    n = int(settings.get("glossary_source_chars", 9000))
+    vals = {"glossary": c["glossary"], "chapter_title": chapter_title, "text": text[:n], "name_instructions": c["name_instructions"]}
+    for attempt in range(2):
+        try:
+            out, _r = ollama_chat(settings, fill(sec.get("system", ""), vals), fill(sec.get("user", "{text}"), vals), fmt="json", temperature=0.1)
+        except Exception:
+            continue
+        obj = _parse_json_obj(out)
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+# ---------------------------------------------------------------- background worker
+
+JOB = {"running": False, "slug": None, "state": "idle", "current_ch": None, "current_part": "", "done_in_run": 0,
+       "total_in_run": 0, "errors_in_run": 0, "avg_sec_per_ch": None, "eta_sec": None, "last_error": "", "message": "",
+       "started": None, "finished": None, "range": None}
+_STOP = threading.Event()
+_THREAD = None
+
+
+def job_status(slug=None):
+    with _LOCK:
+        s = dict(JOB)
+    if slug and s.get("slug") != slug:
+        s = {"running": False, "slug": slug, "state": "idle", "other_running": JOB.get("running"), "other_slug": JOB.get("slug")}
+    return s
+
+
+def _set(**kw):
+    with _LOCK:
+        JOB.update(kw)
+
+
+def start_job(slug, start_ch=None, end_ch=None, force=False):
+    global _THREAD
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a job is already running (%s); stop it first" % JOB.get("slug"))
+        proj = load_project(slug)
+        if not proj:
+            raise KeyError(slug)
+        if not (proj.get("settings") or {}).get("model"):
+            raise ValueError("choose an Ollama model first")
+        nums = [int(c["num"]) for c in proj["chapters"]]
+        last = nums[-1] if nums else 0
+        a = max(1, int(start_ch or 1))
+        b = min(int(end_ch or last), last)
+        if a > b:
+            raise ValueError("empty chapter range")
+        todo = [c["num"] for c in proj["chapters"] if a <= int(c["num"]) <= b and (force or c.get("status") != "done")]
+        _STOP.clear()
+        JOB.update({"running": True, "slug": slug, "state": "running", "current_ch": None, "current_part": "", "done_in_run": 0,
+                    "total_in_run": len(todo), "errors_in_run": 0, "avg_sec_per_ch": None, "eta_sec": None, "last_error": "",
+                    "message": "starting", "started": time.strftime("%Y-%m-%d %H:%M:%S"), "finished": None, "range": [a, b],
+                    "force": bool(force)})
+        _THREAD = threading.Thread(target=_worker, args=(slug, todo), name="polisher-worker", daemon=True)
+        _THREAD.start()
+        return job_status(slug)
+
+
+def stop_job():
+    _STOP.set()
+    with _LOCK:
+        if JOB.get("running"):
+            JOB["state"] = "stopping"
+            JOB["message"] = "stopping after the current chapter"
+    return job_status()
+
+
+def _polish_chapter(slug, num, settings, prompts, book_title):
+    proj = load_project(slug)
+    ch = next(c for c in proj["chapters"] if int(c["num"]) == int(num))
+    src = read_text(src_path(slug, num))
+    gl = load_glossary(slug)
+    raw_title = ch.get("title") or ""
+    if settings.get("auto_glossary"):
+        _set(current_part="glossary")
+        found = extract_glossary(settings, prompts, gl, raw_title, src)
+        if found:
+            with _LOCK:
+                gl2 = load_glossary(slug)  # re-read so a user edit made meanwhile wins
+                if merge_glossary(gl2, found, num):
+                    save_glossary(slug, gl2)
+                gl = gl2
+    chunks = chunk_text(src, settings.get("chunk_words", 1400))
+    out_parts, prev_tail = [], ""
+    for i, chunk in enumerate(chunks, 1):
+        _set(current_part=("part %d/%d" % (i, len(chunks))) if len(chunks) > 1 else "text")
+        if chunk.strip() == epub_io.SCENE_BREAK:
+            out_parts.append(chunk)
+            continue
+        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk, i, len(chunks), prev_tail)
+        out_parts.append(pol)
+        tail = [p for p in split_paragraphs(pol) if p != epub_io.SCENE_BREAK][-2:]
+        prev_tail = "\n\n".join(tail)[-800:]
+    text = clean_model_text("\n\n".join(out_parts), {})
+    ptitle = ""
+    if settings.get("polish_titles"):
+        _set(current_part="title")
+        ptitle = polish_title(settings, prompts, gl, raw_title, book_title)
+    write_text(pol_path(slug, num), text)
+    return text, ptitle
+
+
+def _worker(slug, todo):
+    prompts = load_prompts()
+    times = []
+    try:
+        proj = load_project(slug)
+        settings = dict(default_settings())
+        settings.update(proj.get("settings") or {})
+        book_title = proj.get("title", "")
+        if (settings.get("polish_synopsis") and (proj.get("synopsis") or "").strip()
+                and not (proj.get("synopsis_polished") or "").strip() and not _STOP.is_set()):
+            _set(message="polishing synopsis", current_part="synopsis")
+            try:
+                sec = prompts.get("synopsis", {})
+                c = _ctx(settings, load_glossary(slug), prompts)
+                c["glossary_block"] = _gblock(prompts.get("polish", {}), c)
+                out, _r = ollama_chat(settings, fill(sec.get("system", ""), c),
+                                      fill(sec.get("user", "{text}"), {"book_title": book_title, "text": proj["synopsis"]}))
+                out = clean_model_text(out, prompts)
+                if out:
+                    with _LOCK:
+                        p2 = load_project(slug)
+                        p2["synopsis_polished"] = out
+                        save_project(slug, p2)
+            except Exception as e:
+                _set(last_error="synopsis: %s" % e)
+        for idx, num in enumerate(todo):
+            if _STOP.is_set():
+                break
+            t0 = time.time()
+            _set(current_ch=num, message="polishing chapter %d" % num)
+            set_chapter(slug, num, status="working", error=None)
+            try:
+                text, ptitle = _polish_chapter(slug, num, settings, prompts, book_title)
+                dt = time.time() - t0
+                fields = {"status": "done", "error": None, "sec": round(dt, 1), "polished_words": words(text),
+                          "polished_at": time.strftime("%Y-%m-%d %H:%M:%S"), "edited": None}
+                if ptitle:
+                    fields["polished_title"] = ptitle
+                set_chapter(slug, num, **fields)
+                times.append(dt)
+            except Exception as e:
+                set_chapter(slug, num, status="error", error=str(e)[:300])
+                with _LOCK:
+                    JOB["errors_in_run"] = JOB.get("errors_in_run", 0) + 1
+                    JOB["last_error"] = "chapter %d: %s" % (num, str(e)[:300])
+                if "ollama" in str(e).lower() and JOB.get("errors_in_run", 0) >= 3 and not times:
+                    _set(message="Ollama keeps failing; stopped")
+                    break
+            with _LOCK:
+                JOB["done_in_run"] = idx + 1
+                recent = times[-20:]
+                avg = (sum(recent) / len(recent)) if recent else None
+                JOB["avg_sec_per_ch"] = round(avg, 1) if avg else None
+                JOB["eta_sec"] = int(avg * (len(todo) - idx - 1)) if avg else None
+        _set(state="stopped" if _STOP.is_set() else "done", message="stopped" if _STOP.is_set() else "finished")
+    except Exception as e:
+        _set(state="error", last_error=str(e)[:300], message="job failed")
+    finally:
+        try:
+            with _LOCK:
+                p = load_project(slug)
+                changed = False
+                for c in p.get("chapters", []):
+                    if c.get("status") == "working":
+                        c["status"] = "pending"
+                        changed = True
+                if changed:
+                    save_project(slug, p)
+        except Exception:
+            pass
+        _set(running=False, current_ch=None, current_part="", eta_sec=None, finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+# ---------------------------------------------------------------- export
+
+def export_book(slug, start_ch=None, end_ch=None, per_volume=0, fill_missing=False, include_synopsis=True):
+    proj = load_project(slug)
+    if not proj:
+        raise KeyError(slug)
+    nums = [int(c["num"]) for c in proj["chapters"]]
+    a = int(start_ch or 1)
+    b = int(end_ch or (nums[-1] if nums else 0))
+    chapters = []
+    for c in proj["chapters"]:
+        n = int(c["num"])
+        if not (a <= n <= b):
+            continue
+        if c.get("status") == "done":
+            text = read_text(pol_path(slug, n))
+            title = c.get("polished_title") or c.get("title") or ""
+        elif fill_missing:
+            text = read_text(src_path(slug, n))
+            title = c.get("title") or ""
+        else:
+            continue
+        if text.strip():
+            chapters.append({"num": n, "title": title, "text": text})
+    if not chapters:
+        raise ValueError("no polished chapters in this range yet")
+    out_dir = EXPORTS_DIR / slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+    synopsis = (proj.get("synopsis_polished") or proj.get("synopsis") or "") if include_synopsis else ""
+    base = re.sub(r"[^\w\- ]+", "", proj.get("title") or slug).strip()[:80] or slug
+    files = []
+    per = int(per_volume or 0)
+    if per > 0 and len(chapters) > per:
+        for v, first, last, part in epub_io.split_volumes(chapters, per):
+            vt = "%s - Volume %d (Ch %d\u2013%d)" % (proj.get("title") or slug, v, first, last)
+            fn = "%s - Volume %02d (Ch %d-%d).epub" % (base, v, first, last)
+            epub_io.write_epub(str(out_dir / fn), vt, part, author=proj.get("author", ""), language=proj.get("language", "en"),
+                               synopsis=synopsis if v == 1 else None)
+            files.append(fn)
+    else:
+        first, last = chapters[0]["num"], chapters[-1]["num"]
+        fn = "%s (Ch %d-%d).epub" % (base, first, last)
+        epub_io.write_epub(str(out_dir / fn), proj.get("title") or slug, chapters, author=proj.get("author", ""),
+                           language=proj.get("language", "en"), synopsis=synopsis)
+        files.append(fn)
+    return {"files": files, "chapters": len(chapters)}
+
+
+def list_exports(slug):
+    d = EXPORTS_DIR / slug
+    if not d.exists():
+        return []
+    out = []
+    for f in d.iterdir():
+        if f.suffix.lower() == ".epub":
+            st = f.stat()
+            out.append({"name": f.name, "size": st.st_size, "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
+    return sorted(out, key=lambda x: x["name"])

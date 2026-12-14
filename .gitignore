@@ -1,0 +1,52 @@
+# ---- User data (books, progress, glossaries, settings, listen position) ----
+/projects/
+/uploads/
+/exports/
+
+# ---- Voice model for the Listen tab (separate download, ~350 MB) ----
+/tts_models/
+_packaging/tts_models/
+
+# ---- Python virtual environments ----
+/listen_env/
+_packaging/venv_listen/
+.venv/
+venv/
+env/
+
+# ---- Python caches ----
+__pycache__/
+*.py[cod]
+
+# ---- Backups, staging and update packages ----
+/_backups/
+/_staging/
+/updates/
+
+# ---- Packaging: build copies, PyInstaller work folders, exes and zips ----
+# (the build scripts, helpers and portable_entry.py are kept)
+_packaging/build_src/*
+!_packaging/build_src/portable_entry.py
+_packaging/listen_src/
+_packaging/gender_src_listen/
+_packaging/gender_src_plain/
+_packaging/*_exe/
+_packaging/*_exe_*/
+_packaging/NovelPolisher_Portable/
+_packaging/pyi_work*/
+_packaging/*_work*/
+*.exe
+*.zip
+*.spec
+*.log
+
+# ---- Push helper (local only) ----
+/push_to_github.bat
+
+# ---- Editor / OS junk ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.bak
+*.tmp

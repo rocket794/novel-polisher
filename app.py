@@ -1,0 +1,253 @@
+"""app.py - Novel Polisher: standalone Flask UI on 127.0.0.1:5050 (env POLISHER_PORT)."""
+import os
+import re
+import time
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, render_template, request, send_from_directory
+
+import polisher as P
+import listen
+
+app = Flask(__name__, template_folder=str(P.APP_DIR / "templates"))
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
+app.config["JSON_AS_ASCII"] = False
+try:
+    app.json.ensure_ascii = False
+except Exception:
+    pass
+
+listen.register(app)  # Listen tab (text-to-speech)
+
+
+def err(msg, code=400):
+    return jsonify({"ok": False, "error": str(msg)}), code
+
+
+def _proj_or_404(slug):
+    try:
+        proj = P.load_project(slug)
+    except ValueError:
+        abort(404)
+    if not proj:
+        abort(404)
+    return proj
+
+
+@app.get("/")
+def index():
+    return render_template("index.html")
+
+
+@app.get("/api/models")
+def api_models():
+    url = request.args.get("url") or P.default_settings().get("ollama_url", "http://127.0.0.1:11434")
+    try:
+        return jsonify({"ok": True, "models": P.ollama_models(url)})
+    except Exception as e:
+        return jsonify({"ok": False, "models": [], "error": "Ollama not reachable at %s: %s" % (url, e)})
+
+
+@app.get("/api/presets")
+def api_presets():
+    pr = P.load_prompts()
+    return jsonify({"modes": {k: v.get("label", k) for k, v in pr.get("modes", {}).items()},
+                    "name_styles": {k: v.get("label", k) for k, v in pr.get("name_styles", {}).items()},
+                    "defaults": P.default_settings()})
+
+
+@app.get("/api/projects")
+def api_projects():
+    return jsonify({"projects": P.list_projects(), "job": P.job_status()})
+
+
+def _create(path, name):
+    try:
+        slug = P.create_project(path, name)
+    except Exception as e:
+        return err("could not read this EPUB: %s" % e)
+    return jsonify({"ok": True, "slug": slug})
+
+
+@app.post("/api/projects/upload")
+def api_upload():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return err("no file uploaded")
+    name = os.path.basename(f.filename)
+    if not name.lower().endswith(".epub"):
+        return err("please upload an .epub file")
+    P.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^\w.\- ]+", "_", name)
+    dst = P.UPLOADS_DIR / ("%s_%s" % (time.strftime("%Y%m%d-%H%M%S"), safe))
+    f.save(str(dst))
+    return _create(dst, name)
+
+
+@app.post("/api/projects/load_path")
+def api_load_path():
+    data = request.get_json(silent=True) or {}
+    p = (data.get("path") or "").strip().strip('"')
+    if not p:
+        return err("give the full path of an .epub file")
+    path = Path(p)
+    if not path.is_file() or path.suffix.lower() != ".epub":
+        return err("not an .epub file: %s" % p)
+    return _create(path, path.name)
+
+
+@app.delete("/api/projects/<slug>")
+def api_delete(slug):
+    _proj_or_404(slug)
+    try:
+        P.delete_project(slug)
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/projects/<slug>")
+def api_project(slug):
+    proj = _proj_or_404(slug)
+    gl = P.load_glossary(slug)
+    chs = proj.get("chapters", [])
+    counts = {s: sum(1 for c in chs if c.get("status") == s) for s in ("pending", "done", "error", "working")}
+    return jsonify({"slug": slug, "title": proj.get("title"), "author": proj.get("author"), "language": proj.get("language"),
+                    "source_file": proj.get("source_file"), "settings": proj.get("settings", {}),
+                    "synopsis": proj.get("synopsis", ""), "synopsis_polished": proj.get("synopsis_polished", ""),
+                    "chapters": chs, "counts": counts, "job": P.job_status(slug),
+                    "glossary_counts": {"characters": len(gl["characters"]), "terms": len(gl["terms"])},
+                    "exports": P.list_exports(slug)})
+
+
+@app.post("/api/projects/<slug>/settings")
+def api_settings(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "settings": P.update_settings(slug, request.get_json(silent=True) or {})})
+
+
+@app.post("/api/projects/<slug>/start")
+def api_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    try:
+        job = P.start_job(slug, d.get("start_ch"), d.get("end_ch"), bool(d.get("force")))
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "job": job})
+
+
+@app.post("/api/projects/<slug>/stop")
+def api_stop(slug):
+    return jsonify({"ok": True, "job": P.stop_job()})
+
+
+@app.post("/api/projects/<slug>/chapter/<int:num>/repolish")
+def api_repolish(slug, num):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    try:
+        job = P.start_job(slug, num, num, True)
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "job": job})
+
+
+@app.get("/api/projects/<slug>/chapter/<int:num>")
+def api_chapter(slug, num):
+    _proj_or_404(slug)
+    try:
+        return jsonify(P.chapter_view(slug, num))
+    except KeyError:
+        abort(404)
+
+
+@app.post("/api/projects/<slug>/chapter/<int:num>")
+def api_chapter_save(slug, num):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    text = d.get("polished") or ""
+    if not text.strip():
+        return err("the polished text is empty")
+    P.save_manual_edit(slug, num, text, d.get("title"))
+    return jsonify({"ok": True})
+
+
+@app.get("/api/projects/<slug>/glossary")
+def api_glossary(slug):
+    _proj_or_404(slug)
+    return jsonify(P.load_glossary(slug))
+
+
+@app.post("/api/projects/<slug>/glossary")
+def api_glossary_save(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    with P._LOCK:
+        old = P.load_glossary(slug)
+        oldc = {P._key(c.get("name")): c for c in old["characters"]}
+        oldt = {P._key(t.get("source")): t for t in old["terms"]}
+        for c in d.get("characters", []) or []:
+            o = oldc.get(P._key(c.get("name")))
+            same = o and all((o.get(k) or "") == (c.get(k) or "") for k in ("name", "gender", "pronouns", "target", "notes"))
+            c["auto"] = bool(o and o.get("auto") and same)  # an edited row becomes a user entry the model never overwrites
+            if o:
+                c.setdefault("seen", o.get("seen"))
+                c.setdefault("first_ch", o.get("first_ch"))
+        for t in d.get("terms", []) or []:
+            o = oldt.get(P._key(t.get("source")))
+            same = o and all((o.get(k) or "") == (t.get(k) or "") for k in ("source", "target", "notes"))
+            t["auto"] = bool(o and o.get("auto") and same)
+            if o:
+                t.setdefault("seen", o.get("seen"))
+                t.setdefault("first_ch", o.get("first_ch"))
+        gl = P.save_glossary(slug, d)
+    return jsonify({"ok": True, "glossary": gl})
+
+
+@app.post("/api/projects/<slug>/glossary/clear")
+def api_glossary_clear(slug):
+    _proj_or_404(slug)
+    try:
+        gl = P.clear_glossary(slug)
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "glossary": gl})
+
+
+@app.post("/api/projects/<slug>/export")
+def api_export(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    try:
+        res = P.export_book(slug, d.get("start_ch"), d.get("end_ch"), int(d.get("per_volume") or 0),
+                            bool(d.get("fill_missing")), d.get("include_synopsis", True) is not False)
+    except (ValueError, KeyError) as e:
+        return err(e)
+    res["ok"] = True
+    res["urls"] = ["/api/exports/%s/%s" % (slug, f) for f in res["files"]]
+    res["exports"] = P.list_exports(slug)
+    return jsonify(res)
+
+
+@app.get("/api/exports/<slug>/<path:filename>")
+def api_download(slug, filename):
+    try:
+        d = P.EXPORTS_DIR / P.pdir(slug).name
+    except ValueError:
+        abort(404)
+    if "/" in filename or "\\" in filename or not filename.lower().endswith(".epub"):
+        abort(404)
+    return send_from_directory(str(d), filename, as_attachment=True, mimetype="application/epub+zip")
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("POLISHER_PORT", "5050"))
+    for d in (P.PROJECTS_DIR, P.EXPORTS_DIR, P.UPLOADS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+    print("Novel Polisher on http://127.0.0.1:%d" % port)
+    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

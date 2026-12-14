@@ -1,0 +1,19 @@
+#listen-page { display:none; gap:12px; height:calc(100vh - 210px); }
+#listen-page.on { display:flex; }
+#lsList { overflow:auto; flex:1; }
+.lsr { flex:1; display:flex; flex-direction:column; min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:8px; }
+.lsr .ctl { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:10px; border-bottom:1px solid var(--line); }
+.lsr .ctl label { color:var(--dim); display:flex; gap:6px; align-items:center; }
+#lsPlay { font-size:20px; padding:10px 26px; min-width:150px; background:#1f6b48; border-color:#2a8a5e; }
+#lsPlay.playing { background:#6b5a1f; border-color:#8a7a2a; }
+.lsnav button { font-size:16px; padding:8px 12px; }
+#lsInfo { padding:6px 12px; color:var(--dim); font-size:13px; border-bottom:1px solid var(--line); min-height:28px; }
+#lsText { flex:1; overflow:auto; padding:18px 28px 40vh; font:21px/1.7 Georgia, serif; }
+#lsText p { margin:0 0 .9em; padding:6px 10px; border-radius:6px; cursor:pointer; border-left:4px solid transparent; }
+#lsText p:hover { background:#1d2129; }
+#lsText p.head { font-weight:600; color:#cfd8ff; }
+#lsText p.cur { background:#24314f; border-left-color:var(--acc); }
+#lsPron { display:none; padding:10px; border-bottom:1px solid var(--line); max-height:45%; overflow:auto; }
+#lsPron.on { display:block; }
+#lsPron table { margin-bottom:8px; }
+.lsch.last .t::after { content:"  \25C0 last listened"; color:var(--ok); font-size:12px; }

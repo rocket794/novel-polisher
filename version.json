@@ -6,5 +6,25 @@
     "Characters whose gender changes during a story: per-chapter pronouns in the glossary (new button in the glossary editor).",
     "The auto-glossary can spot a transformation or reveal and suggests it for you to accept or dismiss.",
     "Stories without a gender change are polished exactly as before."
-  ]
+  ],
+  "exe": {
+    "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
+    "assets": {
+      "listen": {
+        "name": "NovelPolisher-listen.exe",
+        "size": 65134399,
+        "sha256": "7651c693a493b05821d7eb742f9fec3dc39d57cb349ac23f653ebdc492f3f5b5"
+      },
+      "plain": {
+        "name": "NovelPolisher-plain.exe",
+        "size": 13929732,
+        "sha256": "74285aa1b3c62ed5861063b0d0b224eef4e0d0c37ae38a17528177324cb32f24"
+      }
+    },
+    "updater": {
+      "name": "Updater.exe",
+      "size": 9670835,
+      "sha256": "a4386ee6e189f08490a5eed9d11bfe365d9e777252995554d923cc281a849d8e"
+    }
+  }
 }

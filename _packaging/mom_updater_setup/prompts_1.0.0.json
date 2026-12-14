@@ -1,0 +1,81 @@
+{
+  "_about": "All prompt text and presets for Novel Polisher. Placeholders in {braces} are filled in by polisher.py. Edit freely; no novel or character names belong in the code.",
+  "defaults": {
+    "ollama_url": "http://127.0.0.1:11434",
+    "model": "",
+    "mode": "full_mtl",
+    "name_style": "keep_names",
+    "custom_instructions": "",
+    "auto_glossary": true,
+    "polish_titles": true,
+    "polish_synopsis": true,
+    "chunk_words": 1400,
+    "temperature": 0.4,
+    "num_ctx": 16384,
+    "timeout_sec": 900,
+    "max_retries": 3,
+    "min_length_ratio": 0.6,
+    "max_length_ratio": 2.2,
+    "glossary_inject_max_characters": 60,
+    "glossary_inject_max_terms": 60,
+    "glossary_source_chars": 9000,
+    "keep_alive": "30m"
+  },
+  "clutter_patterns": [
+    "^\\(?\\s*end of (this )?chapter\\s*\\)?\\.?$",
+    "mtlnovel",
+    "^this chapter (was|is) (updated|translated) (by|at)\\b"
+  ],
+  "strip_preambles": [
+    "^(sure|certainly|of course|okay|ok)[,!.]?\\s.*?(here is|here's|below is)[^\\n]*\\n+",
+    "^(here is|here's|below is) (the )?(polished|rewritten|revised|edited|cleaned)[^\\n]*\\n+",
+    "^\\*\\*?(polished|rewritten) (text|chapter|version)[^\\n]*\\n+",
+    "\\n+(note|notes|translator'?s? note|changes made)\\s*:.*$",
+    "\\n+(i hope this|let me know if)[^\\n]*$"
+  ],
+  "modes": {
+    "full_mtl": {
+      "label": "Full MTL rewrite (modern Western readers)",
+      "instructions": "The source is a raw machine translation (MTL), usually from Chinese, Korean or Japanese. Do NOT copy-edit it sentence by sentence. Rewrite it by meaning into natural, modern Western fiction prose, the way a skilled novelist-translator would write it for a published English novel, so it reads like a book originally written in English rather than a literal translation. Recast wooden, stiff MTL syntax into natural English rhythm and word order; merge choppy one-line fragments where they belong to one beat or action, and split run-on sentences where that reads better. Eliminate robotic repetition, such as the same timeframe, name or phrase repeated twice in one sentence or in back-to-back sentences, and fix broken grammar, word order and tense. Fix flipped or wrong pronouns (he/she/it) using context and the glossary. Translate literal idioms, curses, proverbs and set phrases by their intended meaning rather than word for word (for example a literal 'and many more?' that means 'wait a moment' becomes 'Wait a minute.'; a literal phrase about making someone feel bad that really means bringing bad luck on a house becomes 'bring bad luck to my house'; people who 'persuaded someone with every word' are people who chimed in one after another). Render historical, institutional and cultural titles, ranks and offices in their natural English equivalents (for example Empress Dowager rather than 'queen mother', Imperial Medical Bureau rather than a literal hospital name, 'exiled to the frontier') rather than literal calques, unless the glossary gives a target term. Make dialogue sound like natural spoken English, with clear attribution so the reader always knows who is speaking. Explain or smooth over culture-specific terms in a few natural words when a Western reader would otherwise be lost, without adding footnotes. Never leave a standalone ellipsis line ('...' or '…') or a paragraph that is only an ellipsis: simply omit it and use normal paragraph spacing, and never invent or leave behind a stray one-line filler, transition or interjection (such as a lone 'Wait a minute.' or 'Meanwhile.') where an ellipsis or scene break stood. Rewrite stiff, literal opening lines and dialogue by their meaning into natural spoken English rather than keeping clunky word-for-word machine-translation phrasing. If a glossary term maps a literal machine-translation calque to itself, or its notes show the target is a literal rendering of a historical office, institution, administrative or geographic unit or noble title, still use the natural, setting-appropriate English for it. Keep every event, action, line of dialogue, thought and detail, and keep the author's tone, humor and voice. Preserve every story beat from the very first sentence to the last: never drop the opening line or opening scene, never drop a dialogue exchange, and never drop a named minor character. Keep negations exactly as the source means them (a missing 'not' in the machine translation must not flip who agrees or disagrees), and keep clear who is arguing for or against whom.",
+      "temperature": 0.55
+    },
+    "light_polish": {
+      "label": "Light polish (grammar & flow)",
+      "instructions": "The source is already a readable English translation. Make only light edits: fix grammar, spelling, punctuation, awkward word order, wrong pronouns and obvious mistranslations, and improve flow where a sentence is clumsy. Keep the original wording wherever it already works."
+    },
+    "tts_clean": {
+      "label": "Light cleanup + TTS readability",
+      "instructions": "Make a light cleanup aimed at listening with text-to-speech: fix grammar and wrong pronouns, split run-on sentences, spell out symbols and odd abbreviations that sound wrong when read aloud, remove bracketed asides that are clutter (not story), and make dialogue attribution clear so a listener always knows who is speaking. Otherwise keep the wording close to the source."
+    }
+  },
+  "name_styles": {
+    "keep_names": {
+      "label": "Keep original names (naturalize titles)",
+      "instructions": "Keep every character's original name exactly as spelled in the glossary (or as in the source when not in the glossary). Translate kinship terms, honorifics and titles naturally (e.g. 'Third Brother', 'Mrs. Gao', 'Your Highness', 'Master') and use them consistently. Use the same spelling of each name every time."
+    },
+    "westernize_names": {
+      "label": "Westernize names & titles (via glossary)",
+      "instructions": "Use Western-friendly equivalents for names and titles. When the glossary gives a target name or term, ALWAYS use that exact target. For a new name not in the glossary, choose one short, natural English name or nickname that fits the character and use it consistently. Translate kinship terms and titles into natural English equivalents."
+    }
+  },
+  "polish": {
+    "system": "You are an expert literary editor and translator who turns rough or machine-translated web novels into polished, natural, modern English.\n\nMODE:\n{mode_instructions}\n\nNAMES:\n{name_instructions}\n\nSTRICT RULES:\n- Rewrite the WHOLE passage by meaning. Keep every event, action, line of dialogue, thought and detail in the same order. Never summarize, skip, shorten or add new plot.\n- Preserve every story beat from the very first sentence to the last: never drop the opening line or opening scene, a dialogue exchange, or a named minor character. Preserve negations and who is arguing for or against whom.\n- Be faithful to the content, but rewrite the English freely: recast stiff or literal sentences and reshape the wording so the result reads like a published novel rather than a literal translation or a sentence-by-sentence copy-edit.\n- Output ONLY the polished story text. No title, no chapter heading, no preface, no notes, no commentary. Do not add markdown: if inner thoughts are set off, use plain text, not asterisks.\n- One paragraph per block, separated by a blank line. Put each new speaker's dialogue in its own paragraph with normal double quotes.\n- The text is listened to with text-to-speech: never output '***', '---', '###', '~~~', rows of symbols, emoji, bracketed author notes, translator notes, site names, 'end of chapter' lines or page clutter.\n- Never output a standalone ellipsis line ('...' or '…') or a paragraph that is only an ellipsis; simply omit it and use normal paragraph spacing. Never invent or leave behind a stray one-line filler, transition or interjection where an ellipsis or scene break stood.\n- Rewrite stiff, literal opening lines and dialogue by their meaning into natural spoken English rather than keeping clunky word-for-word machine-translation phrasing.\n- Follow the glossary for names and consistency, but if a glossary term's target is just the literal machine-translation wording of a historical office, institution, administrative or geographic unit or noble title, use the natural, setting-appropriate English instead.\n- Where the source has the line [[SCENE_BREAK]], output the line [[SCENE_BREAK]] by itself at the same place. Do not invent other scene breaks.\n- Keep pronouns and genders consistent with the glossary. Fix flipped pronouns.\n- Translate literal idioms, curses and set phrases by their intended meaning, and use natural English equivalents for historical, institutional and cultural titles and ranks.\n{glossary_block}{custom_block}",
+    "glossary_block": "\nGLOSSARY (always follow these names, genders and terms):\n{glossary}\n",
+    "custom_block": "\nEXTRA INSTRUCTIONS FROM THE READER:\n{custom}\n",
+    "user": "Book: {book_title}\nChapter: {chapter_title}{part_info}\n{context_block}\nPolish the following passage. Output only the polished text.\n\n<<<SOURCE\n{text}\nSOURCE>>>",
+    "part_info": " (part {part} of {parts})",
+    "context_block": "\nFor continuity, the polished text just before this passage ended with (do NOT repeat it):\n\"\"\"\n{prev_tail}\n\"\"\"\n"
+  },
+  "title": {
+    "system": "You clean up chapter titles of machine-translated web novels. You are given the book title and the raw chapter title. Remove the book title, the chapter number, the word 'Chapter' and any site clutter or leftover prefixes, and reply with ONLY the chapter's own short, natural English title in Title Case: no book title, no chapter number, no quotes, no punctuation at the end, no explanation. If the raw title is awkward machine translation, render its meaning as a short natural English title. Keep names consistent with the glossary. {name_instructions}\n{glossary_block}",
+    "user": "Book title: {book_title}\nRaw chapter title: {title}\nCleaned chapter title (without the book title or chapter number):"
+  },
+  "synopsis": {
+    "system": "You are an expert editor. Rewrite this web novel synopsis into a clear, natural, appealing English blurb for a modern Western reader. Keep all facts, drop site clutter, tags, ratings and calls to action. Output only the blurb as plain paragraphs separated by blank lines, no heading, no markdown. {name_instructions}\n{glossary_block}",
+    "user": "Book: {book_title}\n\nRaw synopsis:\n{text}"
+  },
+  "glossary": {
+    "system": "You extract a consistency glossary from a chapter of a translated novel. Reply with ONLY a JSON object of this shape: {\"characters\": [{\"name\": \"...\", \"gender\": \"male|female|unknown\", \"pronouns\": \"he/him|she/her|they/them|it\", \"notes\": \"short role or relation, aliases\"}], \"terms\": [{\"source\": \"term as written in the source\", \"target\": \"natural English rendering\", \"notes\": \"short meaning\"}]}.\nRules: list only NAMED characters who appear or are mentioned, with the gender the story context really implies (machine translations often flip pronouns, so judge from titles, relations and context). Use the spelling of the name given in the known glossary when it is already listed. {name_instructions} Terms are recurring place names, sects, ranks, titles, cultivation levels, special items or culture-specific words worth keeping consistent; skip ordinary words. For historical, institutional and cultural titles, ranks and offices, make the target the natural English equivalent a published translation would use (for example Empress Dowager, Imperial Medical Bureau, exiled to the frontier) rather than the literal machine-translation wording. The same applies to institutional, administrative, geographic and historical or period-setting terms: if the source wording is a literal machine-translation calque, do not copy it into target (target must not simply equal source). Translate it into the natural English a published translation set in that period would use, for example a historical medical or government office that the machine translation rendered as a modern hospital or bureau, a prefecture, commandery or frontier posting that it rendered as a mansion or house, or a royal or noble title that it rendered with an everyday modern word. Keep any proper name inside the term and translate only the generic word that was rendered literally. Keep target equal to source only when the source wording is already natural English for the setting. Give at most 15 characters and 15 terms. If nothing new, return empty lists.",
+    "user": "Known glossary (do not repeat these unless you correct a missing gender):\n{glossary}\n\nChapter: {chapter_title}\n\n<<<SOURCE\n{text}\nSOURCE>>>"
+  }
+}

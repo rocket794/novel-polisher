@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Novel Polisher launcher with auto-update from GitHub (standard library only).
 
+One codebase for both kinds of install:
+  * source install (app.py next to this file): started by update_and_run.bat, replaces code files;
+  * portable exe install: built as Updater.exe and placed next to NovelPolisher.exe; downloads the
+    matching prebuilt NovelPolisher.exe (with or without the Listen tab) from the GitHub release,
+    checks its SHA-256, backs up and swaps the old exe, merges prompts.json, then starts it.
+
 Started by update_and_run.bat. On start it:
   1. reads update_settings.json (mode: "ask" | "auto" | "off"; created with defaults if missing),
   2. checks version.json on GitHub (no login, short timeout; continues offline if unreachable),
@@ -31,11 +37,29 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
-SETTINGS_PATH = APP_DIR / "update_settings.json"
-LOG_PATH = APP_DIR / "updater.log"
-BASE_DIR = APP_DIR / "_update_base"          # shipped copies of the installed version (for merging)
-VERSION_PATH = APP_DIR / "VERSION"
+FROZEN = bool(getattr(sys, "frozen", False))
+EXE_NAME = "NovelPolisher.exe"
+
+
+def set_app_dir(d):
+    global APP_DIR, SETTINGS_PATH, LOG_PATH, BASE_DIR, VERSION_PATH
+    APP_DIR = Path(d).resolve()
+    SETTINGS_PATH = APP_DIR / "update_settings.json"
+    LOG_PATH = APP_DIR / "updater.log"
+    BASE_DIR = APP_DIR / "_update_base"      # shipped copies of the installed version (for merging)
+    VERSION_PATH = APP_DIR / "VERSION"
+
+
+set_app_dir(Path(sys.executable).parent if FROZEN else Path(__file__).parent)
+
+
+def install_mode():
+    """'source' (app.py here), 'exe' (NovelPolisher.exe here) or '' (neither)."""
+    if (APP_DIR / "app.py").is_file() and (APP_DIR / "polisher.py").is_file():
+        return "source"
+    if (APP_DIR / EXE_NAME).is_file():
+        return "exe"
+    return ""
 
 DEFAULT_SETTINGS = {
     "_about": "Novel Polisher updates. mode: ask = ask before installing (default), auto = install without asking, off = never check.",
@@ -384,6 +408,237 @@ def apply_update(release, plan, new_version):
     return True
 
 
+# ---------------------------------------------------------------- portable exe installs
+def detect_variant(settings):
+    """Which NovelPolisher.exe this install has: 'listen' (with the Listen tab) or 'plain'."""
+    v = str(settings.get("exe_variant", "")).strip().lower()
+    if v in ("listen", "plain"):
+        return v, "set in update_settings.json"
+    if (APP_DIR / "tts_models" / "kokoro-v1.0.onnx").is_file():
+        return "listen", "voice model found in tts_models"
+    exe = APP_DIR / EXE_NAME
+    try:
+        needle, tail = b"kokoro_onnx", b""
+        with open(exe, "rb") as f:
+            while True:
+                chunk = f.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                if needle in tail + chunk:
+                    return "listen", "the current NovelPolisher.exe contains the Listen tab"
+                tail = chunk[-len(needle):]
+    except OSError:
+        pass
+    return "plain", "the current NovelPolisher.exe has no Listen tab"
+
+
+def file_sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def asset_url(settings, tag, name):
+    return "https://github.com/%s/releases/download/%s/%s" % (settings["repo"], tag, name)
+
+
+def asset_reachable(url, timeout):
+    try:
+        req = urllib.request.Request(url, headers=UA, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.headers.get("Content-Length")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:
+        return str(e), None
+
+
+def download_asset(url, dst, size, sha, timeout=30):
+    """Stream url to dst, checking size and SHA-256. Raises on any problem (dst removed)."""
+    h, got, shown = hashlib.sha256(), 0, 0
+    req = urllib.request.Request(url, headers=UA)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(dst, "wb") as f:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+                got += len(chunk)
+                if size and got - shown >= 5 * 1024 * 1024:
+                    shown = got
+                    print("  downloading... %d of %d MB" % (got // 1048576, size // 1048576), end="\r", flush=True)
+        print(" " * 60, end="\r")
+        if size and got != int(size):
+            raise ValueError("download is %d bytes, expected %d" % (got, int(size)))
+        if sha and h.hexdigest().lower() != str(sha).lower():
+            raise ValueError("SHA-256 check failed (the file is damaged or not the expected one)")
+    except BaseException:
+        try:
+            Path(dst).unlink()
+        except OSError:
+            pass
+        raise
+    return got
+
+
+def exe_update(args, settings, manifest, new):
+    exe_info = manifest.get("exe") or {}
+    tag = manifest.get("tag") or ("v" + new)
+    variant, why = detect_variant(settings)
+    asset = (exe_info.get("assets") or {}).get(variant)
+    log("Program type: NovelPolisher.exe %s (%s)" % ("with the Listen tab" if variant == "listen" else "without the Listen tab", why))
+    if not asset or not asset.get("name") or not asset.get("sha256"):
+        log("This version has no ready-made NovelPolisher.exe yet - update skipped for now.")
+        return
+    url = asset_url(settings, tag, asset["name"])
+    t = float(settings.get("timeout_seconds", 6))
+    # the release's prompts.json (small zip of the tagged source)
+    try:
+        release = read_release(download_zip(settings, manifest))
+    except Exception as e:
+        log("%s. Starting the version you have." % e)
+        return
+    got = release.get("VERSION", b"").decode("utf-8", "replace").strip()
+    if got and parse_version(got) != parse_version(new):
+        log("The download is version %s, not %s (GitHub may still be updating) - update cancelled for now." % (got, new))
+        return
+    prompts = None
+    if "prompts.json" in release:
+        pp = APP_DIR / "prompts.json"
+        prompts = merge_prompts(pp.read_bytes() if pp.is_file() else None,
+                                (BASE_DIR / "prompts.json").read_bytes() if (BASE_DIR / "prompts.json").is_file() else None,
+                                release["prompts.json"])
+    upd = exe_info.get("updater") or {}
+    self_update = bool(FROZEN and upd.get("sha256") and file_sha256(sys.executable).lower() != str(upd["sha256"]).lower())
+    log("")
+    log("What the update changes:" if not args.dry_run else "DRY RUN - what the update would change:")
+    log("  replace  %s  <- %s (%.1f MB, SHA-256 %s...)" % (EXE_NAME, asset["name"], int(asset.get("size", 0)) / 1048576, str(asset["sha256"])[:16]))
+    log("           from %s" % url)
+    if prompts:
+        data, rep = prompts
+        log("  prompts.json: " + rep["note"])
+        for k, label in (("added", "new sections"), ("kept_yours", "your edits kept"), ("kept_deleted", "kept deleted (you removed them)"), ("removed", "removed by the update")):
+            if rep[k]:
+                log("      %s: %s" % (label, ", ".join(rep[k][:12]) + (" ..." if len(rep[k]) > 12 else "")))
+    if self_update:
+        log("  replace  Updater.exe  <- %s (newer updater)" % upd.get("name", "Updater.exe"))
+    if args.dry_run:
+        status, length = asset_reachable(url, max(t, 10))
+        if status == 200:
+            log("  release file check: OK (HTTP 200, %s bytes)" % length)
+        else:
+            log("  release file check: NOT available yet (%s) - a real update would be skipped until it is uploaded" % status)
+        log("DRY RUN finished - nothing was changed.")
+        return
+
+    dl = APP_DIR / (EXE_NAME + ".download")
+    try:
+        log("Downloading %s ..." % asset["name"])
+        download_asset(url, dl, int(asset.get("size", 0)), asset["sha256"])
+        log("Download OK, SHA-256 checked.")
+    except Exception as e:
+        log("Could not download the new program (%s). Starting the version you have." % e)
+        return
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bk = APP_DIR / "_backups" / ("update_%s_%s" % (new, stamp))
+    saved = []
+    for rel in (EXE_NAME, "prompts.json", "VERSION", "_update_base/prompts.json", "_update_base/VERSION"):
+        src = APP_DIR / rel
+        if src.is_file():
+            (bk / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, bk / rel)
+            saved.append(rel)
+    log("Backup of the current files: %s" % bk)
+    try:
+        os.replace(dl, APP_DIR / EXE_NAME)
+        if prompts:
+            data, rep = prompts
+            if data is not None:
+                atomic_write(APP_DIR / "prompts.json", data)
+            elif rep["note"].startswith("your prompts.json is not valid"):
+                atomic_write(APP_DIR / "prompts.new.json", release["prompts.json"])
+            atomic_write(BASE_DIR / "prompts.json", release["prompts.json"])
+        atomic_write(BASE_DIR / "VERSION", (new + "\n").encode("utf-8"))
+        atomic_write(VERSION_PATH, (new + "\n").encode("utf-8"))
+    except Exception as e:
+        log("Problem while installing (%s) - putting the old files back." % e)
+        for rel in saved:
+            try:
+                shutil.copy2(bk / rel, APP_DIR / rel)
+            except OSError as e2:
+                log("  could not restore %s: %s (it is in %s)" % (rel, e2, bk))
+        try:
+            dl.unlink()
+        except OSError:
+            pass
+        log("UPDATE FAILED - your old version was put back and still works.")
+        return
+    log("UPDATE OK - Novel Polisher is now version %s." % new)
+    if self_update:
+        update_self(settings, tag, upd)
+
+
+def update_self(settings, tag, upd):
+    """Replace the running Updater.exe: Windows lets a running exe be renamed, just not overwritten."""
+    me = Path(sys.executable)
+    new = me.with_name(me.stem + ".new.exe")
+    old = me.with_name(me.stem + ".old.exe")
+    try:
+        download_asset(asset_url(settings, tag, upd.get("name", "Updater.exe")), new, int(upd.get("size", 0)), upd["sha256"])
+        if old.exists():
+            old.unlink()
+        os.replace(me, old)
+        os.replace(new, me)
+        log("Updater.exe updated too.")
+    except Exception as e:
+        log("(The updater itself could not be updated this time: %s. Not a problem.)" % e)
+        if not me.exists() and old.exists():
+            try:
+                os.replace(old, me)
+            except OSError:
+                pass
+
+
+def cleanup_old_updater():
+    if FROZEN:
+        old = Path(sys.executable).with_name(Path(sys.executable).stem + ".old.exe")
+        try:
+            if old.exists():
+                old.unlink()
+        except OSError:
+            pass
+
+
+def start_exe(updated_msgs):
+    port = os.environ.get("POLISHER_PORT", "5050")
+    os.environ["POLISHER_PORT"] = port
+    exe = APP_DIR / EXE_NAME
+    log("Starting Novel Polisher (%s) - it opens http://127.0.0.1:%s" % (exe.name, port))
+    try:
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        subprocess.Popen([str(exe)], cwd=str(APP_DIR), creationflags=flags)
+    except OSError as e:
+        log("Could not start %s: %s" % (exe, e))
+        wait_enter()
+        return 1
+    if updated_msgs:
+        import time
+        time.sleep(6)       # leave the update messages readable for a moment
+    return 0
+
+
+def wait_enter():
+    try:
+        input("Press Enter to close this window...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 # ---------------------------------------------------------------- main flow
 def ask_user(new_version):
     try:
@@ -401,7 +656,7 @@ def ask_user(new_version):
 
 def check_and_update(args, settings):
     cur = current_version()
-    log("Novel Polisher %s - checking for updates..." % cur)
+    log("Novel Polisher %s (%s install) - checking for updates..." % (cur, install_mode()))
     release = None
     if args.from_zip:
         release = read_release(Path(args.from_zip).read_bytes())
@@ -428,6 +683,9 @@ def check_and_update(args, settings):
         return
     if not args.dry_run and settings["mode"] == "ask" and not ask_user(new):
         log("Update skipped. Starting the version you have.")
+        return
+    if install_mode() == "exe":
+        exe_update(args, settings, manifest, new)
         return
     if release is None:
         try:
@@ -471,12 +729,32 @@ def main():
     ap.add_argument("--from-zip", metavar="FILE", help="use a local release zip instead of downloading from GitHub")
     ap.add_argument("--no-start", action="store_true", help="do not start Novel Polisher afterwards")
     ap.add_argument("--check", action="store_true", help="only check for a newer version")
+    ap.add_argument("--dir", metavar="FOLDER", help="the Novel Polisher folder to update (default: this program's folder)")
     args = ap.parse_args()
+    if args.dir:
+        set_app_dir(args.dir)
+    mode = install_mode()
+    if not mode:
+        print("No Novel Polisher was found in %s. Put %s next to NovelPolisher.exe (or app.py)." % (APP_DIR, "Updater.exe" if FROZEN else "updater.py"))
+        if FROZEN:
+            wait_enter()
+        return 1
+    cleanup_old_updater()
     settings = load_settings()
     port = int(os.environ.get("POLISHER_PORT", "5050") or 5050)
     if port_in_use(port) and not (args.dry_run or args.check):
-        log("Novel Polisher already seems to be open (port %d is in use). Close its window first, then start it again." % port)
+        log("Novel Polisher already seems to be open (port %d is in use), so nothing is updated or started now." % port)
+        if mode == "exe":
+            try:
+                import webbrowser
+                webbrowser.open("http://127.0.0.1:%d" % port)
+                log("Opened it in the browser. Close its black window first if you want to update.")
+                import time
+                time.sleep(4)
+            except Exception:
+                pass
         return 1
+    log_size = LOG_PATH.stat().st_size if LOG_PATH.is_file() else 0   # to see later whether an update ran
     if settings["mode"] == "off" and not (args.dry_run or args.check or args.from_zip):
         log("Update check is off (update_settings.json).")
     else:
@@ -484,11 +762,15 @@ def main():
             check_and_update(args, settings)
         except Exception as e:      # an updater problem must never stop the app from starting
             log("Updater problem: %s. Starting the version you have." % e)
-    if (APP_DIR / "listen.py").exists() and not (APP_DIR / "tts_models" / "kokoro-v1.0.onnx").exists():
+    has_voice = (APP_DIR / "tts_models" / "kokoro-v1.0.onnx").exists()
+    if not has_voice and ((APP_DIR / "listen.py").exists() if mode == "source" else detect_variant(settings)[0] == "listen"):
         log("Note: the Listen tab's voice model (tts_models\\kokoro-v1.0.onnx + voices-v1.0.bin) is not installed. "
             "It is a separate one-time download and is not part of the updates.")
     if args.dry_run or args.check or args.no_start:
         return 0
+    if mode == "exe":
+        updated = LOG_PATH.is_file() and b"UPDATE" in LOG_PATH.read_bytes()[log_size:]
+        return start_exe(updated)
     return start_app()
 
 

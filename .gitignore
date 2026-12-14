@@ -56,3 +56,8 @@ desktop.ini
 /_update_base/
 /prompts.new.json
 *.updating
+
+# ---- Release builds (build_release_exes.ps1) ----
+_packaging/release_*/
+_packaging/release_src_*
+

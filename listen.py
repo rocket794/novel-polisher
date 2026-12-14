@@ -28,7 +28,13 @@ VOICES = [
     ("bm_fable", "Fable (British man, storyteller)"),
 ]
 VOICE_IDS = {v for v, _ in VOICES}
-DEFAULT_STATE = {"ch": None, "i": 0, "voice": "af_heart", "speed": 1.0, "volume": 0.9, "auto_names": True}
+DEFAULT_STATE = {"ch": None, "i": 0, "voice": "af_heart", "speed": 1.0, "volume": 0.9, "auto_names": True, "pause": 0.3}
+# Silence added after the last sound of every spoken paragraph (seconds). Kokoro often ends a clip right on the
+# last sound of the last word, and the audio output can still be playing the tail when the browser reports the end,
+# so without this the last word can be cut off when the next paragraph starts.
+TAIL_PAD_SEC = 0.25
+TAIL_KEEP_SEC = 0.05   # quiet tail kept before the padding
+PAUSE_MAX = 1.5
 
 _ENGINE = {"k": None, "error": None, "loading": False}
 _ENGINE_LOCK = threading.Lock()
@@ -99,6 +105,12 @@ def save_state(slug, new):
         s["volume"] = round(max(0.0, min(float(s.get("volume") or 0), 1.0)), 2)
     except (TypeError, ValueError):
         pass
+    try:
+        p = s.get("pause")
+        p = DEFAULT_STATE["pause"] if p is None or p == "" else float(p)
+        s["pause"] = round(max(0.0, min(p, PAUSE_MAX)), 2)
+    except (TypeError, ValueError):
+        s["pause"] = DEFAULT_STATE["pause"]
     if s.get("voice") not in VOICE_IDS:
         s["voice"] = DEFAULT_STATE["voice"]
     s["auto_names"] = bool(s.get("auto_names"))
@@ -262,6 +274,18 @@ def _silence(sec=0.25, sr=24000):
     return _wav(np.zeros(int(sr * sec), dtype="float32"), sr)
 
 
+def pad_tail(samples, sr, pad=TAIL_PAD_SEC):
+    """Trim the silent tail after the last sound (keeping TAIL_KEEP_SEC of it), then add pad seconds of silence."""
+    import numpy as np
+    x = np.asarray(samples, dtype="float32").reshape(-1)
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    if peak > 0:
+        loud = np.nonzero(np.abs(x) > max(0.003, peak * 0.01))[0]
+        if loud.size:
+            x = x[:min(x.size, int(loud[-1]) + 1 + int(sr * TAIL_KEEP_SEC))]
+    return np.concatenate([x, np.zeros(int(sr * pad), dtype="float32")])
+
+
 def synth(text, voice, speed):
     key = (text, voice, speed)
     if key in _CACHE:
@@ -273,7 +297,7 @@ def synth(text, voice, speed):
             return _CACHE[key]
         lang = "en-gb" if voice.startswith("b") else "en-us"
         samples, sr = k.create(text, voice=voice, speed=speed, lang=lang)
-        data = _wav(samples, sr)
+        data = _wav(pad_tail(samples, sr), sr)
     _CACHE[key] = data
     while len(_CACHE) > _CACHE_MAX:
         _CACHE.popitem(last=False)

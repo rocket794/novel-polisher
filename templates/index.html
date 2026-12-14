@@ -89,6 +89,85 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 .gtpend { padding:4px 6px; border:1px dashed #5a4a1e; border-radius:6px; }
 .gtadd { margin-top:4px; }
 </style>
+<style id="tv-style">
+/* TV / high contrast theme (html.tv) - near-white on pure black, yellow highlights, thick borders */
+html.tv { --bg:#000000; --panel:#000000; --panel2:#0d0d0d; --line:#f5f5f5; --text:#f5f5f5; --dim:#e6e6e6; --acc:#ffd400; --ok:#5dffa8; --warn:#ffd400; --bad:#ff7b7b; }
+html.tv body { background:#000; color:#f5f5f5; font-size:16px; }
+html.tv header, html.tv .bar { background:#000; border-bottom:2px solid #f5f5f5; }
+html.tv .tabs { border-bottom:2px solid #f5f5f5; }
+html.tv select, html.tv input, html.tv textarea, html.tv button { background:#000; color:#f5f5f5; border:2px solid #f5f5f5; }
+html.tv input::placeholder, html.tv textarea::placeholder { color:#cfcfcf; opacity:1; }
+html.tv button:hover, html.tv button:focus-visible { border-color:#ffd400; }
+html.tv button.primary { background:#003a8c; border-color:#f5f5f5; color:#fff; }
+html.tv button.green { background:#005c2e; border-color:#f5f5f5; color:#fff; }
+html.tv button.danger { background:#7a0000; border-color:#f5f5f5; color:#fff; }
+html.tv button:disabled { opacity:.6; color:#cfcfcf; }
+html.tv :focus-visible, html.tv input:focus, html.tv select:focus, html.tv textarea:focus, html.tv button:focus { outline:3px solid #ffd400; outline-offset:1px; }
+html.tv input[type=range], html.tv input[type=checkbox] { accent-color:#ffd400; }
+html.tv .bar label, html.tv .row label, html.tv th, html.tv .pane .lbl { color:#f5f5f5; }
+html.tv .muted, html.tv #status, html.tv td.auto { color:#e6e6e6; }
+html.tv .track { background:#333; border:1px solid #f5f5f5; }
+html.tv .fill { background:#ffd400; }
+html.tv #banner.err { background:#3a0000; color:#fff; border-bottom:2px solid #ff7b7b; }
+html.tv #banner.info { background:#001f3f; color:#fff; border-bottom:2px solid #ffd400; }
+html.tv .tab { color:#e6e6e6; border:2px solid transparent; border-bottom:none; }
+html.tv .tab:hover { color:#ffd400; }
+html.tv .tab.on { background:#000; border-color:#f5f5f5; color:#ffd400; font-weight:600; }
+html.tv .list, html.tv .viewer, html.tv .card, html.tv dialog { background:#000; border:2px solid #f5f5f5; }
+html.tv .list .head, html.tv .viewer .head { border-bottom:2px solid #f5f5f5; }
+html.tv .ch { border-bottom:1px solid #8a8a8a; }
+html.tv .ch:hover { background:#1a1a1a; }
+html.tv .ch.sel { background:#000; color:#ffd400; box-shadow:inset 4px 0 0 #ffd400; font-weight:600; }
+html.tv .ch .n { color:#e6e6e6; }
+html.tv .ch.sel .n { color:#ffd400; }
+html.tv .pane + .pane { border-left:2px solid #f5f5f5; }
+html.tv .pane textarea, html.tv .pane .ro { background:#000; color:#f5f5f5; border:2px solid #f5f5f5; font-size:17px; }
+html.tv th, html.tv td { border-bottom:1px solid #8a8a8a; }
+html.tv a { color:#ffd400; }
+html.tv .gtbox { background:#000; border:2px solid #f5f5f5; }
+html.tv .gtbtn { color:#f5f5f5; }
+html.tv .gtbtn.has { border-color:#ffd400; color:#ffd400; }
+html.tv .gtbtn.pend { border-color:#ffd400; color:#ffd400; }
+html.tv .gtauto, html.tv .gtnote { color:#e6e6e6; }
+html.tv .gtpend { border-color:#ffd400; }
+/* Listen tab */
+html.tv .lsr { background:#000; border:2px solid #f5f5f5; }
+html.tv .lsr .ctl, html.tv #lsInfo, html.tv #lsPron { border-bottom:2px solid #f5f5f5; }
+html.tv .lsr .ctl label { color:#f5f5f5; }
+html.tv #lsPlay { background:#005c2e; border-color:#f5f5f5; color:#fff; }
+html.tv #lsPlay.playing { background:#5a4a00; border-color:#ffd400; color:#fff; }
+html.tv #lsInfo { color:#f5f5f5; }
+html.tv #lsText { font-size:24px; color:#f5f5f5; }
+html.tv #lsText p:hover { background:#1a1a1a; }
+html.tv #lsText p.head { color:#f5f5f5; }
+html.tv #lsText p.cur { background:#000; color:#ffd400; border-left-color:#ffd400; outline:2px solid #ffd400; font-weight:600; }
+html.tv .lsch.last .t::after { color:#5dffa8; }
+#dispCtl { display:flex; gap:10px; align-items:center; }
+#dispCtl label { color:var(--dim); display:flex; gap:6px; align-items:center; white-space:nowrap; }
+html.tv #dispCtl label { color:#f5f5f5; }
+</style>
+<script>
+/* display settings: theme + text size, kept in this browser (localStorage) */
+(function () {
+  var root = document.documentElement;
+  function apply() {
+    var tv = false, sc = 100;
+    try { tv = localStorage.getItem("np_theme") === "tv"; sc = parseInt(localStorage.getItem("np_ui_scale") || "100", 10); } catch (e) {}
+    if (!(sc >= 100 && sc <= 175)) sc = 100;
+    root.classList.toggle("tv", tv);
+    root.style.zoom = sc === 100 ? "" : (sc / 100);
+    var c = document.getElementById("tvTheme"), s = document.getElementById("uiScale");
+    if (c) c.checked = tv;
+    if (s) { s.value = String(sc); if (s.selectedIndex < 0) { s.value = "100"; root.style.zoom = ""; } }
+  }
+  apply();
+  document.addEventListener("DOMContentLoaded", function () {
+    apply();
+    document.getElementById("tvTheme").onchange = function () { try { localStorage.setItem("np_theme", this.checked ? "tv" : "dark"); } catch (e) {} apply(); };
+    document.getElementById("uiScale").onchange = function () { try { localStorage.setItem("np_ui_scale", this.value); } catch (e) {} apply(); };
+  });
+})();
+</script>
 </head>
 <body>
 <header>
@@ -101,6 +180,10 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
   <span style="flex:1"></span>
   <label class="muted">Ollama model <select id="model"></select></label>
   <button id="btnModels" title="Refresh models">&#8635;</button>
+  <span id="dispCtl">
+    <label title="Brighter colours and thicker borders, easier to read on an older TV"><input type="checkbox" id="tvTheme"> TV / high contrast</label>
+    <label title="Size of all text in the app">Text size <select id="uiScale"><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="140">140%</option><option value="150">150%</option><option value="175">175%</option></select></label>
+  </span>
 </header>
 <div class="bar">
   <label>Mode <select id="mode"></select></label>

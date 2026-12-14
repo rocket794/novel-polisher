@@ -18,6 +18,7 @@
     "<label>Voice <select id='lsVoice'></select></label>" +
     "<label>Speed <input id='lsSpeed' type='range' min='0.6' max='1.6' step='0.05'> <span id='lsSpeedV'></span></label>" +
     "<label>Volume <input id='lsVol' type='range' min='0' max='1' step='0.05'></label>" +
+    "<label title='Extra wait after each paragraph before the next one starts'>Pause between sentences <input id='lsPause' type='range' min='0' max='1.5' step='0.05'> <span id='lsPauseV'></span></label>" +
     "<button id='lsPronBtn'>Name pronunciation</button></div>" +
     "<div id='lsPron'><div class='muted' style='margin-bottom:6px'>How names are spoken. This only changes the speech, never the chapter text. " +
     "<label><input type='checkbox' id='lsAuto'> Also say Chinese names from the glossary automatically</label></div>" +
@@ -26,7 +27,51 @@
     "<button id='lsPronSave' class='primary'>Save pronunciation</button></div>" +
     "<div id='lsInfo'>Pick a book at the top, then press Play.</div><div id='lsText'></div></div>";
 
-  var L = { slug: "", chapters: [], state: null, ch: null, paras: [], i: 0, playing: false, audio: new Audio(), cache: {}, token: 0, chCache: {}, auto: [], saveT: null };
+  var L = { slug: "", chapters: [], state: null, ch: null, paras: [], i: 0, playing: false, player: null, fb: null, cache: {}, token: 0, chCache: {}, auto: [], saveT: null, gapT: null, endT: null, clipDone: -1 };
+  // Playback uses the Web Audio API: each paragraph's WAV is decoded into memory and played by its own
+  // AudioBufferSourceNode. Before, one <audio> element was reused and its src was set to the next paragraph as soon
+  // as "ended" fired. Changing src stops the element and can throw away the tail still waiting in the output buffer,
+  // which cut off the end of the last word. Now a finished clip is never stopped; the next one only starts after the pause.
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var actx = null, gain = null;
+  try { if (AC) { actx = new AC(); gain = actx.createGain(); gain.connect(actx.destination); } } catch (e) { actx = null; }
+  function decode(ab) {
+    return new Promise(function (res, rej) {
+      var p;
+      try { p = actx.decodeAudioData(ab, res, rej); } catch (e) { rej(e); return; }
+      if (p && p.then) p.then(res, rej);
+    });
+  }
+  function makeWA() {
+    var pl = { cur: null, ended: null };
+    pl.play = function (buf, url, vol) {
+      gain.gain.value = vol;
+      var src = actx.createBufferSource();
+      src.buffer = buf;
+      src.connect(gain);
+      src.onended = function () { try { src.disconnect(); } catch (e) {} if (pl.cur === src && pl.ended) pl.ended(); };
+      pl.cur = src;
+      var start = function () { src.start(0); };
+      if (actx.state === "suspended") return actx.resume().then(start);
+      start();
+      return Promise.resolve();
+    };
+    pl.stop = function () { var c = pl.cur; pl.cur = null; if (c) { c.onended = null; try { c.stop(0); } catch (e) {} try { c.disconnect(); } catch (e) {} } if (actx.state === "suspended") actx.resume().catch(function () {}); };
+    pl.setVolume = function (v) { gain.gain.value = v; };
+    pl.onended = function (f) { pl.ended = f; };
+    return pl;
+  }
+  function makeFB() {
+    var a = new Audio(), pl = { el: a, ended: null };
+    pl.play = function (buf, url, vol) { a.volume = vol; a.src = url; return a.play(); };
+    pl.stop = function () { a.pause(); };
+    pl.setVolume = function (v) { a.volume = v; };
+    pl.onended = function (f) { pl.ended = f; };
+    a.addEventListener("ended", function () { if (pl.ended) pl.ended(); });
+    return pl;
+  }
+  function stopAll() { if (L.player) L.player.stop(); if (L.fb && L.fb !== L.player) L.fb.stop(); }
+  L.player = actx ? (L.wa = makeWA()) : (L.fb = makeFB());
 
   function key(ch, i) { return [L.slug, ch, i, L.state.voice, L.state.speed, L.state.auto_names ? 1 : 0].join("|"); }
   function audioUrl(ch, i) {
@@ -38,20 +83,24 @@
     if (!L.cache[k]) {
       L.cache[k] = fetch(audioUrl(ch, i)).then(function (r) {
         if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error(j.error || ("speech failed (HTTP " + r.status + ")")); });
-        return r.blob();
-      }).then(function (b) { return URL.createObjectURL(b); });
+        return r.arrayBuffer();
+      }).then(function (ab) {
+        var url = URL.createObjectURL(new Blob([ab], { type: "audio/wav" }));
+        if (!actx) return { url: url, buf: null };
+        return decode(ab.slice(0)).then(function (buf) { return { url: url, buf: buf }; }, function () { return { url: url, buf: null }; });
+      });
       L.cache[k].catch(function () { delete L.cache[k]; });
     }
     return L.cache[k];
   }
   function dropCache() {
-    Object.keys(L.cache).forEach(function (k) { L.cache[k].then(function (u) { URL.revokeObjectURL(u); }, function () {}); });
+    Object.keys(L.cache).forEach(function (k) { L.cache[k].then(function (u) { URL.revokeObjectURL(u.url); }, function () {}); });
     L.cache = {};
   }
   function trimCache(ch, i) {
     Object.keys(L.cache).forEach(function (k) {
       var p = k.split("|"), c = parseInt(p[1], 10), j = parseInt(p[2], 10);
-      if (c !== ch && c !== nextChNum(ch) || (c === ch && j < i - 3)) { L.cache[k].then(function (u) { URL.revokeObjectURL(u); }, function () {}); delete L.cache[k]; }
+      if (c !== ch && c !== nextChNum(ch) || (c === ch && j < i - 3)) { L.cache[k].then(function (u) { URL.revokeObjectURL(u.url); }, function () {}); delete L.cache[k]; }
     });
   }
   function loadChapter(n) {
@@ -73,7 +122,7 @@
     clearTimeout(L.saveT);
     L.saveT = setTimeout(function () {
       if (!L.slug) return;
-      jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/state", { ch: L.ch, i: L.i, voice: L.state.voice, speed: L.state.speed, volume: L.state.volume, auto_names: L.state.auto_names });
+      jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/state", { ch: L.ch, i: L.i, voice: L.state.voice, speed: L.state.speed, volume: L.state.volume, auto_names: L.state.auto_names, pause: pauseVal() });
     }, 400);
   }
   function renderList() {
@@ -96,10 +145,12 @@
     var c = L.chapters[idxOf(L.ch)];
     info((c ? "Chapter " + c.num + ": " + c.title : "") + "  \u2014  paragraph " + (L.i + 1) + " of " + L.paras.length + (L.playing ? "" : "  (paused)"));
   }
+  function clearTimers() { clearTimeout(L.gapT); clearTimeout(L.endT); L.gapT = L.endT = null; }
   function openCh(n, i, keepPlaying) {
     L.token++;
+    clearTimers();
     var t = L.token;
-    L.audio.pause();
+    stopAll();
     return loadChapter(n).then(function (j) {
       if (t !== L.token) return;
       L.ch = n; L.paras = j.paras; L.i = Math.max(0, Math.min(i || 0, L.paras.length - 1));
@@ -123,13 +174,23 @@
     var t = L.token, ch = L.ch, i = L.i;
     mark(false);
     saveState();
-    if (!L.audio.src || L.audio.paused) info("Preparing speech\u2026");
-    getAudio(ch, i).then(function (url) {
+    info("Preparing speech\u2026");
+    getAudio(ch, i).then(function (a) {
       if (t !== L.token || !L.playing) return;
-      L.audio.src = url;
-      L.audio.volume = L.state.volume;
       mark(false);
-      return L.audio.play().then(prefetch);
+      var pl;
+      if (actx && a.buf) { pl = L.wa || (L.wa = makeWA()); }
+      else { pl = L.fb || (L.fb = makeFB()); }
+      pl.onended(function () { onClipEnded(pl); });
+      if (L.player && L.player !== pl) L.player.stop();
+      L.player = pl;
+      L.clipDone = -1;
+      return Promise.resolve(pl.play(a.buf, a.url, L.state.volume)).then(function () {
+        if (t !== L.token) return;
+        // safety net: if "ended" never arrives, move on after the clip length + 2 s
+        if (a.buf) { clearTimeout(L.endT); L.endT = setTimeout(function () { if (t === L.token) onClipEnded(pl); }, a.buf.duration * 1000 + 2000); }
+        prefetch();
+      });
     }).catch(function (e) {
       if (t !== L.token) return;
       setPlaying(false);
@@ -146,9 +207,18 @@
     L.playing = on;
     $("lsPlay").innerHTML = on ? "&#10074;&#10074; Pause" : "&#9654; Play";
     $("lsPlay").classList.toggle("playing", on);
-    if (!on) { L.token++; L.audio.pause(); }
+    if (!on) { L.token++; clearTimers(); stopAll(); }
   }
-  L.audio.addEventListener("ended", function () { if (L.playing) advance(); });
+  function pauseVal() { var p = L.state ? parseFloat(L.state.pause) : NaN; return isFinite(p) ? Math.max(0, Math.min(p, 1.5)) : 0.3; }
+  function onClipEnded(pl) {
+    if (pl !== L.player || !L.playing || L.clipDone === L.token) return;
+    L.clipDone = L.token;
+    clearTimeout(L.endT); L.endT = null;
+    var t = L.token;
+    // wait for the chosen pause before starting the next paragraph (the finished clip is left alone meanwhile)
+    clearTimeout(L.gapT);
+    L.gapT = setTimeout(function () { L.gapT = null; if (t === L.token && L.playing) advance(); }, Math.round(pauseVal() * 1000));
+  }
 
   function refreshList() {
     if (!L.slug) return Promise.resolve();
@@ -158,6 +228,7 @@
         L.state = j.state;
         $("lsVoice").value = L.state.voice; $("lsSpeed").value = L.state.speed; $("lsSpeedV").textContent = L.state.speed + "x";
         $("lsVol").value = L.state.volume; $("lsAuto").checked = !!L.state.auto_names;
+        $("lsPause").value = pauseVal(); $("lsPauseV").textContent = pauseVal().toFixed(2) + " s";
       }
       if (!j.engine.ok) info(j.engine.error);
       renderList();
@@ -191,7 +262,8 @@
   $("lsVoice").onchange = function () { L.state.voice = this.value; dropCache(); saveState(); if (L.playing) playCurrent(); };
   $("lsSpeed").oninput = function () { $("lsSpeedV").textContent = this.value + "x"; };
   $("lsSpeed").onchange = function () { L.state.speed = parseFloat(this.value); dropCache(); saveState(); if (L.playing) playCurrent(); };
-  $("lsVol").oninput = function () { L.state.volume = parseFloat(this.value); L.audio.volume = L.state.volume; saveState(); };
+  $("lsVol").oninput = function () { L.state.volume = parseFloat(this.value); if (L.wa) L.wa.setVolume(L.state.volume); if (L.fb) L.fb.setVolume(L.state.volume); saveState(); };
+  $("lsPause").oninput = function () { if (!L.state) return; L.state.pause = parseFloat(this.value); $("lsPauseV").textContent = pauseVal().toFixed(2) + " s"; saveState(); };
   $("lsAuto").onchange = function () { L.state.auto_names = this.checked; dropCache(); saveState(); };
   document.addEventListener("keydown", function (ev) {
     if (!page.classList.contains("on") || /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;

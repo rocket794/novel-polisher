@@ -1,7 +1,7 @@
 # build_release_exes.ps1 - builds the GitHub release files for one version (portable exe installs):
 #   NovelPolisher-listen.exe  (with the Listen tab, built with venv_listen)
 #   NovelPolisher-plain.exe   (without the Listen tab)
-#   Updater.exe               (updater.py from the current checkout; stdlib only)
+#   Updater.exe               (updater.py from the current checkout; bundles certifi + truststore for HTTPS)
 # plus assets.json (names, sizes, SHA-256) to paste into version.json under "exe".
 # Sources come from the git tag (default: v + VERSION), so the exes match exactly what source installs get.
 # Usage:  powershell -ExecutionPolicy Bypass -File .\_packaging\build_release_exes.ps1 [-Tag v1.1.0] [-VenvListen <python.exe>]
@@ -55,7 +55,7 @@ Copy-Item $l (Join-Path $Rel "NovelPolisher-listen.exe")
 $p = Build $PlainPython $SrcP "NovelPolisher" @("--add-data", "$SrcP\templates;templates", "portable_entry.py")
 Copy-Item $p (Join-Path $Rel "NovelPolisher-plain.exe")
 Copy-Item (Join-Path $Repo "updater.py") $SrcU
-$u = Build $PlainPython $SrcU "Updater" @("updater.py")
+$u = Build $PlainPython $SrcU "Updater" @("--hidden-import", "certifi", "--collect-data", "certifi", "--hidden-import", "truststore", "updater.py")
 Copy-Item $u (Join-Path $Rel "Updater.exe")
 
 # 4. assets.json

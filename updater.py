@@ -15,6 +15,9 @@ One codebase for both kinds of install:
     matching prebuilt NovelPolisher.exe (with or without the Listen tab) from the GitHub release,
     checks its SHA-256, backs up and swaps the old exe, merges prompts.json, then starts it.
 
+Downloads over https never switch certificate checking off: Python's default certificates first, then Windows' own check
+(truststore) and the bundled certifi certificates; file downloads that still fail are done by Windows' curl.exe.
+
 Started by update_and_run.bat. On start it:
   1. reads update_settings.json (mode: "ask" | "auto" | "off"; created with defaults if missing),
   2. checks version.json on GitHub (no login, short timeout; continues offline if unreachable),
@@ -41,8 +44,10 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -174,10 +179,152 @@ def save_mode(mode):
         pass
 
 
+# ---------------------------------------------------------------- secure downloads
+# Some PCs cannot verify GitHub's download servers (objects.githubusercontent.com) with Python's own certificate
+# lookup: "CERTIFICATE_VERIFY_FAILED ... unable to get local issuer certificate". Certificate checking is NEVER switched
+# off. Order tried: 1. Python's default (the Windows certificate store), 2. Windows' own check (truststore, if it is
+# in the program), 3. the certifi bundle that ships inside the program. File downloads that still fail are done by
+# Windows' own curl.exe (System32, it uses the Windows certificate store), without a console window.
+NET = {"ctx": None, "name": "", "method": ""}     # ctx/name: the context that worked last; method: how the last download was done
+RELEASES_URL = "https://github.com/%s/releases"
+
+
+def _truststore_ctx():
+    import truststore
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _certifi_ctx():
+    import certifi
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _contexts():
+    """(name, ssl context) candidates; the one that worked last comes first. Contexts are made only when needed."""
+    done = set()
+    if NET["ctx"] is not None:
+        done.add(NET["name"])
+        yield NET["name"], NET["ctx"]
+    for name, make in (("Windows certificates", ssl.create_default_context),
+                       ("Windows certificate check (truststore)", _truststore_ctx),
+                       ("bundled certifi certificates", _certifi_ctx)):
+        if name in done:
+            continue
+        try:
+            ctx = make()
+        except Exception:       # truststore / certifi not in this program
+            continue
+        yield name, ctx
+
+
+def is_cert_error(e):
+    r = getattr(e, "reason", None)
+    return (isinstance(e, ssl.SSLCertVerificationError) or isinstance(r, ssl.SSLCertVerificationError)
+            or "CERTIFICATE_VERIFY_FAILED" in str(e) or "CERTIFICATE_VERIFY_FAILED" in str(r))
+
+
+def is_ssl_failure(e):
+    r = getattr(e, "reason", None)
+    return is_cert_error(e) or isinstance(e, ssl.SSLError) or isinstance(r, ssl.SSLError)
+
+
+def can_use_curl(e):
+    """True for network / certificate problems (curl may succeed), False for HTTP errors such as 404."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    return isinstance(e, (urllib.error.URLError, OSError, ssl.SSLError))
+
+
+def urlopen_safe(req, timeout=30):
+    """urllib.request.urlopen that works on PCs missing a root certificate: on a certificate error it retries with the
+    next certificate source (see above). Other errors are raised as they are. http:// URLs (Ollama on this PC) are opened plainly."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if not url.lower().startswith("https:"):
+        return urllib.request.urlopen(req, timeout=timeout)
+    last, failed = None, []
+    for name, ctx in _contexts():
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        except Exception as e:
+            if not is_cert_error(e):
+                raise
+            last = e
+            failed.append(name)
+            continue
+        if name != NET["name"]:
+            NET["ctx"], NET["name"] = ctx, name
+            if failed:
+                log("The secure connection could not be checked with %s - using %s instead." % (failed[-1], name))
+        return r
+    raise last if last else RuntimeError("no certificate source is available")
+
+
+def curl_path():
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    p = Path(root) / "System32" / "curl.exe"
+    return p if p.is_file() else None
+
+
+def curl_download(url, dst, size=0, progress=None, resume=False, max_time=0, connect_timeout=30):
+    """Download url to dst with Windows' own curl.exe (no console window). resume=True continues a partial dst.
+    progress(bytes_so_far) is called while it runs. Raises OSError with curl's message if it fails."""
+    exe = curl_path()
+    if exe is None:
+        raise OSError("curl.exe was not found on this PC (it comes with Windows 10 and 11)")
+    dst = Path(dst)
+    if not resume:
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+    cmd = [str(exe), "-L", "--fail", "--silent", "--show-error", "--connect-timeout", str(int(connect_timeout)),
+           "-A", UA["User-Agent"], "-o", str(dst)]
+    if resume:
+        cmd[1:1] = ["-C", "-"]
+    if max_time:
+        cmd[1:1] = ["--max-time", str(int(max_time))]
+    else:
+        cmd[1:1] = ["--retry", "2", "--retry-delay", "2"]
+    cmd.append(url)
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    while p.poll() is None:
+        time.sleep(0.3)
+        if progress:
+            try:
+                progress(dst.stat().st_size if dst.exists() else 0)
+            except OSError:
+                pass
+    err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+    p.stderr.close()
+    if p.returncode != 0:
+        raise OSError("curl.exe failed (code %d): %s" % (p.returncode, err or "no message"))
+    return dst.stat().st_size if dst.exists() else 0
+
+
 def http_get(url, timeout, limit=MAX_ZIP_BYTES):
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = r.read(limit + 1)
+    try:
+        with urlopen_safe(req, timeout=timeout) as r:
+            data = r.read(limit + 1)
+    except Exception as e:
+        if not (url.lower().startswith("https:") and is_ssl_failure(e)):
+            raise
+        log("Secure download of %s failed (%s) - trying Windows curl.exe." % (url, short(e)))
+        fd, tmp = tempfile.mkstemp(suffix=".download")
+        os.close(fd)
+        try:
+            curl_download(url, tmp, max_time=max(10, int(timeout) * 4), connect_timeout=max(5, int(timeout)))
+            with open(tmp, "rb") as f:
+                data = f.read(limit + 1)
+            NET["method"] = "Windows curl.exe"
+        except Exception as e2:
+            raise RuntimeError("%s (Windows curl.exe also failed: %s)" % (short(e), short(e2)))
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     if len(data) > limit:
         raise ValueError("download is too large")
     return data
@@ -468,7 +615,7 @@ def asset_url(settings, tag, name):
 def asset_reachable(url, timeout):
     try:
         req = urllib.request.Request(url, headers=UA, method="HEAD")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urlopen_safe(req, timeout=timeout) as r:
             return r.status, r.headers.get("Content-Length")
     except urllib.error.HTTPError as e:
         return e.code, None
@@ -477,38 +624,63 @@ def asset_reachable(url, timeout):
 
 
 def download_asset(url, dst, size, sha, timeout=30, progress=None):
-    """Stream url to dst, checking size and SHA-256. Raises on any problem (dst removed).
+    """Download url to dst, checking size and SHA-256 (unchanged: a file that does not match is removed and refused).
+    Tries Python first (see "secure downloads" above), then Windows' curl.exe; NET["method"] says which one worked.
     progress(got, total) is called a few times a second (setup page); without it a console counter is shown."""
-    h, got, shown, last = hashlib.sha256(), 0, 0, 0.0
-    req = urllib.request.Request(url, headers=UA)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r, open(dst, "wb") as f:
-            while True:
-                chunk = r.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-                h.update(chunk)
-                got += len(chunk)
-                if progress:
-                    now = time.time()
-                    if now - last >= 0.3:
-                        last = now
-                        progress(got, int(size or 0))
-                elif size and got - shown >= 5 * 1024 * 1024:
-                    shown = got
-                    print("  downloading... %d of %d MB" % (got // 1048576, size // 1048576), end="\r", flush=True)
-        if not progress:
-            print(" " * 60, end="\r")
-        if size and got != int(size):
-            raise ValueError("download is %d bytes, expected %d" % (got, int(size)))
-        if sha and h.hexdigest().lower() != str(sha).lower():
-            raise ValueError("SHA-256 check failed (the file is damaged or not the expected one)")
-    except BaseException:
+    dst = Path(dst)
+    NET["method"] = ""
+    state = {"shown": 0, "last": 0.0}
+    size = int(size or 0)
+
+    def tick(got):
+        if progress:
+            now = time.time()
+            if now - state["last"] >= 0.3:
+                state["last"] = now
+                progress(got, size)
+        elif size and got - state["shown"] >= 5 * 1024 * 1024:
+            state["shown"] = got
+            print("  downloading... %d of %d MB" % (got // 1048576, size // 1048576), end="\r", flush=True)
+
+    def unlink():
         try:
-            Path(dst).unlink()
+            dst.unlink()
         except OSError:
             pass
+    try:
+        try:
+            got = 0
+            req = urllib.request.Request(url, headers=UA)
+            with urlopen_safe(req, timeout=timeout) as r, open(dst, "wb") as f:
+                NET["method"] = "Python, " + (NET["name"] or "default certificates")
+                while True:
+                    chunk = r.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+                    tick(got)
+        except Exception as e:
+            if not can_use_curl(e):
+                raise
+            log("Download through Python failed: %s" % short(e))
+            unlink()
+            NET["method"] = "Windows curl.exe"
+            log("Trying Windows' own curl.exe instead ...")
+            try:
+                got = curl_download(url, dst, size, progress=tick)
+            except Exception as e2:
+                NET["method"] = ""
+                raise RuntimeError("Python: %s | Windows curl.exe: %s" % (short(e), short(e2)))
+        if not progress:
+            print(" " * 60, end="\r")
+        got = dst.stat().st_size
+        if size and got != size:
+            raise ValueError("download is %d bytes, expected %d" % (got, size))
+        if sha and file_sha256(dst).lower() != str(sha).lower():
+            raise ValueError("SHA-256 check failed (the file is damaged or not the expected one)")
+    except BaseException:
+        unlink()
         raise
     return got
 
@@ -573,16 +745,22 @@ def exe_update(args, settings, manifest, new):
 
     def prog(got_, total_):
         set_step("update", status="running", progress=(got_ / float(total_)) if total_ else None,
-                 detail="Downloading %s: %s of %s" % (asset["name"], fmt_bytes(got_), fmt_bytes(total_ or got_)))
+                 detail="Downloading %s: %s of %s%s" % (asset["name"], fmt_bytes(got_), fmt_bytes(total_ or got_),
+                                                         (" (" + NET["method"] + ")") if NET["method"] else ""))
     try:
         log("Downloading %s ..." % asset["name"])
         U("running", "Downloading %s ..." % asset["name"], progress=0.0, lines=notes)
         download_asset(url, dl, size, asset["sha256"], progress=prog if GUI["on"] else None)
-        log("Download OK, SHA-256 checked.")
-        U("running", "Download OK, checked. Installing ...", lines=notes)
+        log("Download OK, SHA-256 checked (downloaded with: %s)." % (NET["method"] or "Python"))
+        U("running", "Download OK, checked (%s). Installing ..." % (NET["method"] or "Python"), lines=notes)
     except Exception as e:
+        page = (RELEASES_URL % settings["repo"]) + "/tag/" + tag
         log("Could not download the new program (%s). Starting the version you have." % e)
-        U("error", "Could not download the new program (%s) - starting the version you have." % short(e), lines=notes)
+        log("To update by hand: open %s , download %s and put it in %s as %s." % (page, asset["name"], APP_DIR, EXE_NAME))
+        U("error", "Could not download the new program (%s) - starting the version you have." % short(e, 300),
+          links=[{"label": "Open the release page to download it yourself", "url": page}],
+          lines=["Tried: Python with the Windows certificates, the bundled certificates, and Windows' curl.exe.",
+                 "By hand: download %s from the release page, close Novel Polisher, and save it in %s named %s (replace the old one)." % (asset["name"], APP_DIR, EXE_NAME)] + notes)
         return
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -687,6 +865,7 @@ def wait_enter():
 FALLBACK_MODEL = "hf.co/mradermacher/Huihui-Mistral-Small-3.2-24B-Instruct-2506-abliterated-llamacppfixed-i1-GGUF:i1-Q4_K_S"
 OLLAMA_DOWNLOAD = "https://ollama.com/download"
 VOICE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+VOICE_PAGE = "https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0"
 VOICE_SIZES = {"kokoro-v1.0.onnx": 325532387, "kokoro-v1.0.int8.onnx": 92361271, "voices-v1.0.bin": 28214398}
 STEP_DEFS = [("ollama", "Ollama"), ("model", "Language model"), ("voice", "Voice files (Listen tab)"),
              ("update", "Novel Polisher update"), ("start", "Start Novel Polisher")]
@@ -1060,7 +1239,7 @@ def model_download_size(name, timeout=8):
             host, path = parts[0], "/".join(parts[1:])
         req = urllib.request.Request("https://%s/v2/%s/manifests/%s" % (host, path, tag),
                                      headers=dict(UA, Accept="application/vnd.docker.distribution.manifest.v2+json"))
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urlopen_safe(req, timeout=timeout) as r:
             data = json.loads(r.read(2 * 1024 * 1024).decode("utf-8"))
         total = sum(int(l.get("size", 0)) for l in data.get("layers", [])) + int((data.get("config") or {}).get("size", 0))
         return total or None
@@ -1210,7 +1389,8 @@ def voice_wanted(mode, settings):
 
 
 def download_part(url, dst, size, on_progress):
-    """Download to dst.part (resuming if there is one), check the size, then rename to dst."""
+    """Download to dst.part (resuming if there is one), check the size, then rename to dst.
+    Python first, then Windows' curl.exe if that fails (NET["method"] says which one worked)."""
     dst = Path(dst)
     part = dst.with_name(dst.name + ".part")
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1218,21 +1398,35 @@ def download_part(url, dst, size, on_progress):
     if have > size:
         part.unlink()
         have = 0
+    NET["method"] = ""
     if have < size:
-        headers = dict(UA)
-        if have:
-            headers["Range"] = "bytes=%d-" % have
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
-            resume = bool(have) and r.status == 206
-            got = have if resume else 0
-            with open(part, "ab" if resume else "wb") as f:
-                while True:
-                    chunk = r.read(256 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    got += len(chunk)
-                    on_progress(got)
+        try:
+            headers = dict(UA)
+            if have:
+                headers["Range"] = "bytes=%d-" % have
+            with urlopen_safe(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                NET["method"] = "Python, " + (NET["name"] or "default certificates")
+                resume = bool(have) and r.status == 206
+                got = have if resume else 0
+                with open(part, "ab" if resume else "wb") as f:
+                    while True:
+                        chunk = r.read(256 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        got += len(chunk)
+                        on_progress(got)
+        except Exception as e:
+            if not can_use_curl(e):
+                raise
+            log("Download through Python failed: %s" % short(e))
+            log("Trying Windows' own curl.exe instead ...")
+            NET["method"] = "Windows curl.exe"
+            try:
+                curl_download(url, part, size, progress=on_progress, resume=part.is_file() and part.stat().st_size > 0)
+            except Exception as e2:
+                NET["method"] = ""
+                raise RuntimeError("Python: %s | Windows curl.exe: %s" % (short(e), short(e2)))
     final = part.stat().st_size if part.is_file() else 0
     if final != size:
         try:
@@ -1273,20 +1467,23 @@ def step_voice(mode, settings):
                         return
                     last[0] = now
                     set_step("voice", status="running", progress=min((base + got) / float(total), 1.0),
-                             detail="Downloading %s (%d of %d): %s of %s" % (n, k + 1, len(missing), fmt_bytes(base + got), fmt_bytes(total)))
+                             detail="Downloading %s (%d of %d): %s of %s%s" % (n, k + 1, len(missing), fmt_bytes(base + got), fmt_bytes(total),
+                                                                              (" (" + NET["method"] + ")") if NET["method"] else ""))
                 set_step("voice", status="running", progress=base / float(total), buttons=[], lines=[],
                          detail="Downloading %s (%d of %d) ..." % (n, k + 1, len(missing)))
                 download_part(VOICE_BASE + n, tdir / n, VOICE_SIZES[n], prog)
                 base += VOICE_SIZES[n]
-            step("voice", "ok", "Voice files downloaded (%s)." % fmt_bytes(total))
-            log("Voice files downloaded to %s." % tdir)
+            step("voice", "ok", "Voice files downloaded (%s, %s)." % (fmt_bytes(total), NET["method"] or "Python"))
+            log("Voice files downloaded to %s (downloaded with: %s)." % (tdir, NET["method"] or "Python"))
             return
         except Exception as e:
             log("Voice file download failed: %s" % e)
-            step("voice", "error", "The download failed: %s" % short(e),
+            step("voice", "error", "The download failed: %s" % short(e, 300),
                  buttons=[{"id": "voice_retry", "label": "Retry", "kind": "primary"},
                           {"id": "voice_skip", "label": "Skip for now", "kind": "ghost"}],
-                 lines=["Files come from github.com/thewh1teagle/kokoro-onnx (model-files-v1.0)."])
+                 links=[{"label": "Open the download page (to download by hand)", "url": VOICE_PAGE}],
+                 lines=["Tried: Python with the Windows certificates, the bundled certificates, and Windows' curl.exe.",
+                        "By hand: download %s from that page and save %s in %s, then press Retry." % (", ".join(missing), "them" if len(missing) > 1 else "it", tdir)])
             ACT.clear(["voice_retry", "voice_skip"])
             if ACT.wait(["voice_retry", "voice_skip"]) == "voice_skip":
                 step("voice", "skip", "Skipped - the Listen tab will not work until the voice files are there.")

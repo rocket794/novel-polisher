@@ -21,12 +21,14 @@
     "<label title='Extra wait after each paragraph before the next one starts'>Pause between sentences <input id='lsPause' type='range' min='0' max='1.5' step='0.05'> <span id='lsPauseV'></span></label>" +
     "<button id='lsPronBtn'>Name pronunciation</button></div>" +
     "<div id='lsPron'><div class='muted' style='margin-bottom:6px'>How names are spoken. This only changes the speech, never the chapter text. " +
+    "Type the name as it is written in the book, then how it should sound. <b>Try</b> saves your changes and speaks the name inside a short sentence, the way the reader will say it. " +
     "<label><input type='checkbox' id='lsAuto'> Also say Chinese names from the glossary automatically</label></div>" +
-    "<table><thead><tr><th style='width:35%'>Name in the text</th><th>Say it like</th><th style='width:70px'></th><th style='width:40px'></th></tr></thead><tbody id='lsPronRows'></tbody></table>" +
+    "<table><thead><tr><th style='width:22px'></th><th style='width:35%'>Name in the text</th><th>Say it like</th><th style='width:70px'></th><th style='width:40px'></th></tr></thead><tbody id='lsPronRows'></tbody></table>" +
     "<button id='lsPronAdd'>Add name</button> <button id='lsPronSuggest' title='Add the glossary names with a suggested spelling'>Add names from glossary</button> " +
-    "<button id='lsPronSave' class='primary'>Save pronunciation</button></div>" +
+    "<button id='lsPronSave' class='primary'>Save pronunciation</button> <span id='lsPronHint'></span> <button id='lsPronRevert' style='display:none'>Discard changes</button></div>" +
     "<div id='lsInfo'>Pick a book at the top, then press Play.</div><div id='lsText'></div></div>";
 
+  var PR = { saved: "[]", dirty: false };
   var L = { slug: "", chapters: [], state: null, ch: null, paras: [], i: 0, playing: false, player: null, fb: null, cache: {}, token: 0, chCache: {}, auto: [], saveT: null, gapT: null, endT: null, clipDone: -1 };
   // Playback uses the Web Audio API: each paragraph's WAV is decoded into memory and played by its own
   // AudioBufferSourceNode. Before, one <audio> element was reused and its src was set to the next paragraph as soon
@@ -235,9 +237,17 @@
     });
   }
   function openProject(slug) {
+    // unsaved name changes belong to the book that is closing: offer to keep them
+    if (L.slug && slug !== L.slug && pronDirty()) {
+      if (confirm("You have name pronunciation changes that are not saved yet.\n\nSave them for the book you are leaving?")) {
+        jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation", { entries: collectPron() }).catch(function () {});
+      }
+    }
     setPlaying(false); dropCache();
     L.slug = slug || ""; L.state = null; L.ch = null; L.paras = []; L.chCache = {}; $("lsText").innerHTML = "";
+    $("lsPronRows").innerHTML = ""; PR.saved = "[]"; showDirty();
     if (!L.slug) { $("lsList").innerHTML = ""; info("Pick a book at the top, then press Play."); return; }
+    if ($("lsPron").classList.contains("on")) loadPron();
     refreshList().then(function () {
       var st = L.state;
       var start = st.ch != null && idxOf(st.ch) >= 0 ? st.ch : (L.chapters[0] ? L.chapters[0].num : null);
@@ -273,45 +283,100 @@
   });
 
   // ---- pronunciation list
-  function pronRow(e) {
+  // Rows that differ from what is saved are marked (yellow ● and outline) and a hint is shown next to Save.
+  // Try saves first, so what you hear is what the reader will say. Leaving the page, closing the panel or switching book asks first.
+  function pronRow(e, isNew) {
     var tr = document.createElement("tr");
-    tr.innerHTML = "<td><input data-k='name' value='" + esc(e.name) + "'></td><td><input data-k='say' value='" + esc(e.say) + "'></td>" +
-      "<td><button class='try'>Try</button></td><td><button class='del' title='Remove'>&#10005;</button></td>";
-    tr.querySelector(".del").onclick = function () { tr.remove(); };
-    tr.querySelector(".try").onclick = function () {
-      var say = tr.querySelector("[data-k=say]").value || tr.querySelector("[data-k=name]").value;
-      fetch("/api/listen/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: say + ".", voice: L.state ? L.state.voice : "", speed: L.state ? L.state.speed : 1 }) })
-        .then(function (r) { if (!r.ok) throw new Error("preview failed"); return r.blob(); })
-        .then(function (b) { var a = new Audio(URL.createObjectURL(b)); a.volume = L.state ? L.state.volume : 0.9; a.play(); })
-        .catch(function (e) { info(e.message); });
-    };
+    tr.dataset.on = e.name || ""; tr.dataset.os = e.say || ""; tr.dataset.isnew = isNew ? "1" : "";
+    tr.innerHTML = "<td class='udot' title='Changed, not saved yet'>&#9679;</td><td><input data-k='name' value='" + esc(e.name) + "'></td><td><input data-k='say' value='" + esc(e.say) + "'></td>" +
+      "<td><button class='try' title='Save, then say this name inside a short sentence'>Try</button></td><td><button class='del' title='Remove'>&#10005;</button></td>";
+    tr.querySelector(".del").onclick = function () { tr.remove(); showDirty(); };
+    [].forEach.call(tr.querySelectorAll("input"), function (inp) { inp.addEventListener("input", showDirty); });
+    tr.querySelector(".try").onclick = function () { tryRow(tr); };
     return tr;
-  }
-  function loadPron() {
-    if (!L.slug) return;
-    jget("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation").then(function (j) {
-      L.auto = j.auto || [];
-      var tb = $("lsPronRows"); tb.innerHTML = "";
-      (j.entries || []).forEach(function (e) { tb.appendChild(pronRow(e)); });
-    });
   }
   function collectPron() {
     return [].map.call($("lsPronRows").children, function (tr) { return { name: tr.querySelector("[data-k=name]").value.trim(), say: tr.querySelector("[data-k=say]").value.trim() }; }).filter(function (e) { return e.name; });
   }
-  $("lsPronBtn").onclick = function () { var on = !$("lsPron").classList.contains("on"); $("lsPron").classList.toggle("on", on); if (on) loadPron(); };
-  $("lsPronAdd").onclick = function () { $("lsPronRows").appendChild(pronRow({ name: "", say: "" })); };
+  function pronDirty() { return JSON.stringify(collectPron()) !== PR.saved; }
+  function showDirty() {
+    [].forEach.call($("lsPronRows").children, function (tr) {
+      var n = tr.querySelector("[data-k=name]").value.trim(), s = tr.querySelector("[data-k=say]").value.trim();
+      tr.classList.toggle("dirty", tr.dataset.isnew ? !!n : (n !== tr.dataset.on || s !== tr.dataset.os));
+    });
+    var d = pronDirty();
+    PR.dirty = d;
+    $("lsPronHint").textContent = d ? "\u25CF Unsaved changes \u2014 press Save pronunciation (Try also saves)." : "";
+    $("lsPronSave").classList.toggle("unsaved", d);
+    $("lsPronRevert").style.display = d ? "" : "none";
+    return d;
+  }
+  function renderPron(entries) {
+    var tb = $("lsPronRows"); tb.innerHTML = "";
+    (entries || []).forEach(function (e) { tb.appendChild(pronRow(e, false)); });
+    PR.saved = JSON.stringify(collectPron());
+    showDirty();
+  }
+  function loadPron() {
+    if (!L.slug) return Promise.resolve();
+    return jget("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation").then(function (j) {
+      L.auto = j.auto || [];
+      renderPron(j.entries || []);
+    });
+  }
+  // Saves the whole list. quiet = no restart of the paragraph that is playing. Resolves true if saved.
+  function savePron(quiet) {
+    var entries = collectPron(), seen = {}, dup = null;
+    entries.forEach(function (e) { var k = e.name.toLowerCase(); if (seen[k]) dup = e.name; seen[k] = 1; });
+    return jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation", { entries: entries }).then(function (j) {
+      if (!j.ok) throw new Error(j.error || "save failed");
+      renderPron(j.entries); dropCache();
+      info("Pronunciation saved (" + j.entries.length + " names)." + (dup ? " The name " + dup + " was listed twice; the lower row was kept." : ""));
+      if (!quiet && L.playing) playCurrent();
+      return true;
+    }).catch(function (e) { info("Could not save the pronunciation: " + e.message); return false; });
+  }
+  function tryRow(tr) {
+    var name = tr.querySelector("[data-k=name]").value.trim(), say = tr.querySelector("[data-k=say]").value.trim();
+    if (!name) { info("Type the name as it is written in the book first, then how it should sound."); return; }
+    if (!L.slug) { info("Pick a book first."); return; }
+    var body = { slug: L.slug, name: name, say: say, auto: L.state ? !!L.state.auto_names : true, voice: L.state ? L.state.voice : "", speed: L.state ? L.state.speed : 1 };
+    var saved = pronDirty() ? savePron(true) : Promise.resolve(true);
+    saved.then(function (ok) {
+      if (!ok) return;
+      return fetch("/api/listen/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+        if (!r.ok) throw new Error("preview failed");
+        var spoken = r.headers.get("X-Spoken-Text"), spelled = r.headers.get("X-Spelled-Out");
+        spoken = spoken ? decodeURIComponent(spoken) : ""; spelled = spelled ? decodeURIComponent(spelled) : "";
+        return r.blob().then(function (b) {
+          var a = new Audio(URL.createObjectURL(b)); a.volume = L.state ? L.state.volume : 0.9; a.play();
+          info((spelled ? "Warning: \u201C" + spelled + "\u201D would be read letter by letter, try another spelling.  " : "") + "Saved. Spoken as: \u201C" + spoken + "\u201D");
+        });
+      });
+    }).catch(function (e) { info(e.message); });
+  }
+  $("lsPronBtn").onclick = function () {
+    var on = !$("lsPron").classList.contains("on");
+    if (!on && showDirty()) {
+      if (!confirm("You have name changes that are not saved yet.\n\nPress OK to save them and close, or Cancel to keep editing.")) return;
+      savePron().then(function (ok) { if (ok) $("lsPron").classList.remove("on"); });
+      return;
+    }
+    $("lsPron").classList.toggle("on", on); if (on) loadPron();
+  };
+  $("lsPronAdd").onclick = function () { var tr = pronRow({ name: "", say: "" }, true); $("lsPronRows").appendChild(tr); showDirty(); tr.querySelector("input").focus(); };
   $("lsPronSuggest").onclick = function () {
     var have = {}; collectPron().forEach(function (e) { have[e.name.toLowerCase()] = 1; });
     var added = 0;
-    L.auto.forEach(function (e) { if (!have[e.name.toLowerCase()]) { $("lsPronRows").appendChild(pronRow(e)); added++; } });
+    L.auto.forEach(function (e) { if (!have[e.name.toLowerCase()]) { $("lsPronRows").appendChild(pronRow(e, true)); added++; } });
+    showDirty();
     info(added ? "Added " + added + " name(s). Press Try to hear them, fix any that sound wrong, then Save." : "No new glossary names to add.");
   };
-  $("lsPronSave").onclick = function () {
-    jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation", { entries: collectPron() }).then(function (j) {
-      if (!j.ok) throw new Error(j.error || "save failed");
-      dropCache(); info("Pronunciation saved (" + j.entries.length + " names)."); if (L.playing) playCurrent();
-    }).catch(function (e) { info(e.message); });
-  };
+  $("lsPronSave").onclick = function () { if (L.slug) savePron(); };
+  $("lsPronRevert").onclick = function () { if (confirm("Throw away the changes that are not saved yet?")) loadPron(); };
+  window.addEventListener("beforeunload", function (ev) {
+    if (L.slug && pronDirty()) { ev.preventDefault(); ev.returnValue = ""; return ""; }
+  });
 
   // ---- wiring to the main page
   jget("/api/listen/status").then(function (j) {

@@ -12,6 +12,7 @@ import time
 import wave
 from collections import OrderedDict
 from pathlib import Path
+from urllib.parse import quote
 
 from flask import Blueprint, abort, current_app, jsonify, request, send_from_directory, Response
 
@@ -129,33 +130,44 @@ def load_pron(slug):
 
 
 def save_pron(slug, entries):
-    clean, seen = [], set()
+    # One entry per name (case-insensitive). If a name is listed twice the LOWER row wins (a row added later is
+    # usually the newer one); it keeps the position of the first row.
+    order, by = [], {}
     for e in entries or []:
         if not isinstance(e, dict):
             continue
         n, s = str(e.get("name") or "").strip(), str(e.get("say") or "").strip()
-        if n and n.lower() not in seen:
-            seen.add(n.lower())
-            clean.append({"name": n, "say": s})
+        if n:
+            if n.lower() not in by:
+                order.append(n.lower())
+            by[n.lower()] = {"name": n, "say": s}
+    clean = [by[k] for k in order]
     P.write_json(_pron_path(slug), {"entries": clean})
     _CACHE.clear()
     return clean
 
 
 # ---------------------------------------------------------------- pinyin names -> English-style spelling
-
+# The respellings must be words that espeak (the sound step of the speech engine) says as a word. espeak spells out
+# letter by letter anything it cannot parse: "Jw" -> "jay-w", "Hw" -> "aitch-w", "Shr" -> "S-H-R", "Dz" -> "D-z".
+# So those clusters are never produced: a "w" glide after most consonants is written as its own part ("Hoo-wah"),
+# "y" after a consonant is written "ee-..." ("Shee-ahng"), and zhi/chi/shi/ri end in "ur". respell() also checks
+# every result with espeak (looks_spelled_out) and returns None, so the name is left as written, if it would be spelled out.
 _INITIALS = {"b": "b", "p": "p", "m": "m", "f": "f", "d": "d", "t": "t", "n": "n", "l": "l", "g": "g", "k": "k", "h": "h",
-             "j": "j", "q": "ch", "x": "sh", "zh": "j", "ch": "ch", "sh": "sh", "r": "r", "z": "dz", "c": "ts", "s": "s", "": ""}
+             "j": "j", "q": "ch", "x": "sh", "zh": "j", "ch": "ch", "sh": "sh", "r": "r", "z": "z", "c": "ts", "s": "s", "": ""}
 _FINALS = {"a": "ah", "o": "aw", "e": "uh", "ai": "eye", "ei": "ay", "ao": "ow", "ou": "oh", "an": "ahn", "en": "un",
-           "ang": "ahng", "eng": "ung", "ong": "oong", "er": "ar", "i": "ee", "ia": "yah", "ie": "yeh", "iao": "yow",
-           "iu": "yoh", "ian": "yen", "in": "een", "iang": "yahng", "ing": "ing", "iong": "yoong", "u": "oo", "ua": "wah",
-           "uo": "waw", "uai": "wye", "ui": "way", "uan": "wahn", "un": "wun", "uang": "wahng", "ue": "yweh", "v": "yoo"}
-_PALATAL_U = {"u": "yoo", "uan": "ywen", "un": "yoon", "ue": "yweh"}
+           "ang": "ahng", "eng": "ung", "ong": "oong", "er": "ar", "i": "ee", "ia": "ee-ah", "ie": "ee-eh", "iao": "ee-ow",
+           "iu": "ee-oh", "ian": "ee-en", "in": "een", "iang": "ee-ahng", "ing": "ing", "iong": "ee-oong", "u": "oo",
+           "ua": "wah", "uo": "waw", "uai": "wye", "ui": "way", "uan": "wahn", "un": "wun", "uang": "wahng",
+           "ue": "oo-eh", "v": "oo"}
+_PALATAL_U = {"u": "oo", "uan": "oo-wen", "un": "oon", "ue": "oo-eh"}   # ju/qu/xu, juan/quan/xuan, jun/qun/xun, jue/que/xue
+_I_AFTER = {"z": "uh", "c": "ur", "s": "uh", "zh": "ur", "ch": "ur", "sh": "ur", "r": "ur"}   # zi ci si, zhi chi shi ri
 _ZERO = {"yi": "ee", "ya": "yah", "ye": "yeh", "yao": "yow", "you": "yoh", "yan": "yen", "yin": "een", "yang": "yahng",
-         "ying": "ying", "yong": "yoong", "yu": "yoo", "yue": "yweh", "yuan": "ywen", "yun": "yoon", "wu": "woo",
+         "ying": "ying", "yong": "yoong", "yu": "yoo", "yue": "yoo-eh", "yuan": "yoo-en", "yun": "yoon", "wu": "woo",
          "wa": "wah", "wo": "waw", "wai": "wye", "wei": "way", "wan": "wahn", "wen": "wun", "wang": "wahng", "weng": "wung",
          "a": "ah", "o": "aw", "e": "uh", "ai": "eye", "ei": "ay", "ao": "ow", "ou": "oh", "an": "ahn", "en": "un",
          "ang": "ahng", "eng": "ung", "er": "ar"}
+_FIXES = {"zheng": "jerng"}   # "Jung" would be read as the German name ("yung")
 _ENGLISH = {"long", "fan", "man", "men", "ran", "hang", "sang", "tang", "bin", "pin", "tin", "din", "gin", "hen", "pen",
             "ten", "den", "ban", "can", "pan", "wan", "ken", "he", "she", "me", "an", "in", "a", "o", "e", "bo", "mo",
             "lady", "sister", "brother", "young", "master", "miss", "mrs", "mr", "old", "big", "little", "the", "of",
@@ -174,13 +186,15 @@ def _syllables():
                 fe = _PALATAL_U[fin]
             elif ini in ("j", "q", "x") and not (fin.startswith("i") or fin in _PALATAL_U):
                 continue
-            if fin == "i" and ini in ("z", "c", "s"):
-                fe = "uh"
-            elif fin == "i" and ini in ("zh", "ch", "sh", "r"):
-                fe = "r"
-            if fin in ("v",) and ini not in ("n", "l"):
-                continue
+            if fin == "i" and ini in _I_AFTER:
+                fe = _I_AFTER[ini]
+            if fin == "v":
+                if ini not in ("n", "l"):
+                    continue
+            elif fe.startswith("w") and ie not in ("k", "g", "d", "t"):
+                fe = "oo-" + fe     # "Hwah" is spelled out by espeak, "Hoo-wah" is a word
             out[ini + fin] = ie + fe
+    out.update(_FIXES)
     return out
 
 
@@ -201,15 +215,98 @@ def _segment(word):
     return best[len(w)]
 
 
+# ---- guard: would the speech engine spell this word out letter by letter?
+
+_GUARD = {"tok": None, "names": None, "cache": {}}
+_STRESS = str.maketrans("", "", "\u02c8\u02cc")
+_VOWEL_PHONES = set("aeiouyɑɐɒæɔəɘɚɛɜɝɞɪɨʉʊʌɯɤøœɶɵᵻᵿ")
+
+
+def _tokenizer():
+    k = _ENGINE["k"]
+    if k is not None:
+        return k.tokenizer
+    try:
+        if _GUARD["tok"] is None:
+            from kokoro_onnx.tokenizer import Tokenizer
+            _GUARD["tok"] = Tokenizer()
+        return _GUARD["tok"]
+    except Exception:
+        return None
+
+
+def _phonemes(text):
+    tok = _tokenizer()
+    if tok is None:
+        return None
+    try:
+        with _SYN_LOCK:
+            return tok.phonemize(text, "en-us")
+    except Exception:
+        return None
+
+
+def _letter_names():
+    names = _GUARD["names"]
+    if names is None:
+        names = {}
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            p = _phonemes(ch)
+            if not p:
+                return None
+            names[ch.lower()] = re.sub(r"[\s.,!?;:\"'()-]", "", p.translate(_STRESS))
+        _GUARD["names"] = names
+    return names
+
+
+def looks_spelled_out(word):
+    """True if the speech engine would read this one word as separate letters, or with a letter name in front of
+    it ("Hmph" -> aitch-em-pee-aitch, "Jwahng" -> jay-wahng, "Hwah" -> aitch-wah, "Shr", "Lv"). False if it reads as a
+    word, or if the check cannot run (then the word is left alone)."""
+    word = "".join(c for c in str(word) if c.isalpha())
+    if not word:
+        return False
+    key = word.lower()
+    if key in _GUARD["cache"]:
+        return _GUARD["cache"][key]
+    res = False
+    ph, names = _phonemes(word), _letter_names()
+    if ph is not None and names is not None:
+        s = re.sub(r"[\s.,!?;:\"'()-]", "", ph.translate(_STRESS))
+        if not any(c in _VOWEL_PHONES for c in s):
+            res = True
+        else:
+            pos = run = 0
+            for c in key:
+                n = names.get(c)
+                if n and s.startswith(n, pos):
+                    pos += len(n)
+                    run += 1
+                else:
+                    break
+            if run >= 2:
+                res = True
+            elif run == 1 and len(key) > 1 and key[0] not in "aeiouy" and key[1] not in "aeiouy":
+                res = True
+    _GUARD["cache"][key] = res
+    return res
+
+
+def respelling_ok(text):
+    return not any(looks_spelled_out(w) for w in re.findall(r"[A-Za-z]+", text or ""))
+
+
 def respell(word):
-    """'Xiao' -> 'Shyow', 'Lingran' -> 'Ling-rahn'. None if the word is not plain pinyin."""
+    """'Xiao' -> 'Shee-ow', 'Lingran' -> 'Ling-rahn'. None if the word is not plain pinyin, or if the respelling
+    would be spelled out letter by letter (then the name is left as it is written)."""
     if not word or not word[0].isupper() or not word.isalpha() or word.lower() in _ENGLISH:
         return None
     segs = _segment(word)
     if not segs:
         return None
     out = "-".join(_SYL[s] for s in segs)
-    return out[:1].upper() + out[1:]
+    out = out[:1].upper() + out[1:]
+    return out if respelling_ok(out) else None
 
 
 def auto_names(slug):
@@ -224,15 +321,71 @@ def auto_names(slug):
     return out
 
 
-def apply_pron(slug, text, use_auto):
-    pairs = [(e["name"], e["say"]) for e in load_pron(slug) if e.get("say")]
-    explicit = {n.lower() for n, _ in pairs}
-    if use_auto:
-        pairs += [(n, s) for n, s in auto_names(slug).items() if n.lower() not in explicit]
-    pairs.sort(key=lambda p: -len(p[0]))
-    for name, say in pairs:
-        text = re.sub(r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(name), say, text, flags=re.IGNORECASE)
-    return text
+# ---------------------------------------------------------------- name pronunciation applied to the text
+
+def _norm_name(s):
+    return re.sub(r"\s+", " ", str(s).replace("\u2019", "'")).strip().lower()
+
+
+def apply_pron(slug, text, use_auto, extra=None):
+    """Replace names in the text by their pronunciation: the saved list of this book first, then (if use_auto) the
+    automatic Chinese-name spellings. extra = [(name, say)] typed in the panel but not saved yet: it replaces a saved
+    entry with the same name (used by Try, so Try speaks exactly what the reader will say)."""
+    pairs = [(e["name"], e["say"]) for e in load_pron(slug) if e.get("say")] if slug else []
+    if extra:
+        typed = [(str(n).strip(), str(s or "").strip()) for n, s in extra if str(n or "").strip()]
+        skip = {_norm_name(n) for n, _ in typed}
+        pairs = [p for p in pairs if _norm_name(p[0]) not in skip] + [p for p in typed if p[1]]
+    explicit = {_norm_name(n) for n, _ in pairs}
+    if use_auto and slug:
+        pairs += [(n, s) for n, s in auto_names(slug).items() if _norm_name(n) not in explicit]
+    if not pairs or not text:
+        return text
+    lookup = {}
+    for n, s in pairs:
+        lookup.setdefault(_norm_name(n), s)
+    names = sorted({n for n, _ in pairs}, key=lambda n: -len(n))
+    parts = [re.escape(re.sub(r"\s+", " ", n.replace("\u2019", "'"))).replace("\\ ", r"\s+").replace("'", "['\u2019]") for n in names]
+    # one pass over the text, so a respelling is never matched again by another name; letters on either side = not a match
+    rx = re.compile(r"(?<![^\W\d_])(?:%s)(?![^\W\d_])" % "|".join(parts), re.IGNORECASE)
+    return rx.sub(lambda m: lookup.get(_norm_name(m.group(0)), m.group(0)), text)
+
+
+# Sounds written in novels that the engine would spell out letter by letter ("Hmph" -> "aitch-em-pee-aitch"), and
+# game words. Applied to the spoken text only, after the name list (so a name entry always wins).
+SAYABLE = {
+    "hm": "hmm", "mm": "hmm", "mmm": "hmm", "mmmm": "hmm", "hrm": "hmm", "mn": "hmm", "mnn": "hmm",
+    "hmph": "humf", "hmmph": "humf", "hmmmph": "humf", "hrmph": "humf", "mmph": "humf", "hmpf": "humf",
+    "mhm": "uh-huh", "mmhm": "uh-huh", "mmhmm": "uh-huh",
+    "sh": "shush", "shh": "shush", "shhh": "shush", "shhhh": "shush", "ssh": "shush", "sssh": "shush",
+    "ng": "ung", "tch": "tsk", "tsch": "tsk",
+    "pfft": "pah", "pff": "pah", "pfff": "pah", "pft": "pah",
+    "grr": "growl", "grrr": "growl", "grrrr": "growl", "brr": "burr", "brrr": "burr",
+    "zzz": "snore", "zzzz": "snore", "zzzzz": "snore",
+    "hn": "uh", "hnn": "uh", "hnnn": "uh", "hnnng": "uh", "nnh": "uh", "hng": "uh",
+    "lv": "level", "lvl": "level",
+}
+_LEVEL_RX = re.compile(r"(?<![^\W\d_])(?:lv|lvl)\.?\s*(?=\d)", re.IGNORECASE)
+_SAYABLE_RX = re.compile(r"(?<![^\W\d_])(?<!\d)(?<!\d\s)(%s)(?![^\W\d_])" % "|".join(sorted(SAYABLE, key=lambda w: -len(w))), re.IGNORECASE)
+
+
+def apply_sayable(text):
+    text = _LEVEL_RX.sub(lambda m: "Level " if m.group(0)[:1].isupper() else "level ", text)
+
+    def one(m):
+        w = m.group(1)
+        r = SAYABLE.get(w.lower(), w)
+        return r[:1].upper() + r[1:] if w[:1].isupper() else r
+    return _SAYABLE_RX.sub(one, text)
+
+
+def speak_text(slug, text, use_auto=True, extra=None):
+    """The text exactly as it is given to the speech engine: name pronunciations, then the sayable sounds."""
+    return apply_sayable(apply_pron(slug, text, use_auto, extra))
+
+
+# Try uses this sentence, with the name in it twice (once with 's), so a name is heard in a sentence like in the book.
+CARRIER = "This is %s. Then %s's voice said hello."
 
 
 # ---------------------------------------------------------------- chapters
@@ -369,7 +522,7 @@ def api_audio(slug):
     if _SKIP_SPEECH.match(text) or P.is_ellipsis_line(text):
         data = _silence(0.6)
     else:
-        text = apply_pron(slug, text, request.args.get("auto", "1") != "0")
+        text = speak_text(slug, text, request.args.get("auto", "1") != "0")
         try:
             data = synth(text, voice, speed)
         except Exception as e:
@@ -393,15 +546,37 @@ def api_pron_save(slug):
 
 @bp.post("/api/listen/preview")
 def api_preview():
+    """Try button. With a name: the name goes through the same text steps as the reader (saved list + the typed,
+    maybe unsaved row + automatic names + sayable sounds) inside a short carrier sentence. The spoken text comes back
+    in the X-Spoken-Text header. Without a name: speaks the given text as it is."""
     d = request.get_json(silent=True) or {}
     voice = d.get("voice") if d.get("voice") in VOICE_IDS else DEFAULT_STATE["voice"]
-    text = str(d.get("text") or "")[:400].strip() or "Hello."
+    spoken, spelled = None, []
+    name = str(d.get("name") or "").strip()[:80]
+    if name:
+        say = str(d.get("say") or "").strip()[:120]
+        slug = str(d.get("slug") or "")
+        try:
+            slug = slug if slug and P.load_project(slug) else None
+        except ValueError:
+            slug = None
+        use_auto = d.get("auto", True) not in (False, 0, "0", "false")
+        text = speak_text(slug, CARRIER % (name, name), use_auto, extra=[(name, say)])[:600]
+        spoken = text
+        spelled = [w for w in re.findall(r"[A-Za-z]+", say) if looks_spelled_out(w)]
+    else:
+        text = str(d.get("text") or "")[:400].strip() or "Hello."
     try:
         speed = round(max(0.5, min(float(d.get("speed") or 1.0), 2.0)), 2)
         data = synth(text, voice, speed)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
-    return Response(data, mimetype="audio/wav", headers={"Cache-Control": "no-store"})
+    headers = {"Cache-Control": "no-store"}
+    if spoken is not None:
+        headers["X-Spoken-Text"] = quote(spoken)
+        if spelled:
+            headers["X-Spelled-Out"] = quote(", ".join(spelled))
+    return Response(data, mimetype="audio/wav", headers=headers)
 
 
 def warm_up():

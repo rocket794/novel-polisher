@@ -17,3 +17,9 @@
 #lsPron.on { display:block; }
 #lsPron table { margin-bottom:8px; }
 .lsch.last .t::after { content:"  \25C0 last listened"; color:var(--ok); font-size:12px; }
+/* unsaved pronunciation rows / hint (colours follow the theme, so the TV theme gets yellow) */
+#lsPronRows td.udot { width:22px; color:transparent; text-align:center; padding:4px 2px; }
+#lsPronRows tr.dirty td.udot { color:var(--warn); }
+#lsPronRows tr.dirty input { border-color:var(--warn); box-shadow:0 0 0 1px var(--warn); }
+#lsPronHint { color:var(--warn); margin:0 8px; font-weight:600; }
+#lsPronSave.unsaved { border-color:var(--warn); box-shadow:0 0 0 2px var(--warn); }

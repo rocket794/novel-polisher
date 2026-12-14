@@ -1,0 +1,8 @@
+{
+  "version": "1.0.0",
+  "tag": "v1.0.0",
+  "released": "2026-12-14",
+  "notes": [
+    "First version with the auto-updating launcher (update_and_run.bat)."
+  ]
+}

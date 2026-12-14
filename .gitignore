@@ -50,3 +50,9 @@ Thumbs.db
 desktop.ini
 *.bak
 *.tmp
+
+# ---- Updater: local settings, log and shipped copies used for merging ----
+/update_settings.json
+/_update_base/
+/prompts.new.json
+*.updating

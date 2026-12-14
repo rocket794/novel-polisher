@@ -22,6 +22,18 @@ Then open <http://127.0.0.1:5050> in your browser. If `listen_env` exists next t
 
 Books, progress, glossaries and settings are saved in `projects/`, uploaded EPUBs in `uploads/`, and exported EPUBs in `exports/`. These folders are created automatically and are not part of this repository. Prompts and default settings live in `prompts.json`.
 
+## Updates
+
+Start the app with **update_and_run.bat** instead of run.bat. It checks this repository for a newer version (no login needed, a few seconds at most, and it simply starts the app if you are offline), shows what is new, and installs it before starting Novel Polisher.
+
+- Only the program's code files are replaced. Books, progress, glossaries and settings (projects/, uploads/, exports/), the voice model (tts_models/) and listen_env/ are never touched.
+- The old files are backed up first in `_backups/update_<version>_<time>/`.
+- Your own edits to `prompts.json` are kept: the updater compares it with the copy that shipped with your version (kept in `_update_base/`) and only takes over text you never changed, plus new sections.
+- `update_settings.json` (created on first start): `"mode": "ask"` asks first (default), `"auto"` installs without asking, `"off"` never checks.
+- Everything is logged in `updater.log`.
+
+For maintainers: bump `VERSION` and `version.json` (version, tag, notes), commit, tag `v<version>`, and push both the branch and the tag.
+
 ## Voice model (separate download)
 
 The Listen tab needs two Kokoro files in a `tts_models` folder next to `app.py`:

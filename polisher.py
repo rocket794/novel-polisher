@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import epub_io
+import wordcheck
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECTS_DIR = APP_DIR / "projects"
@@ -111,10 +112,12 @@ def ollama_models(url="http://127.0.0.1:11434", timeout=10):
     return out
 
 
-def ollama_chat(settings, system, user, fmt=None, temperature=None):
+def ollama_chat(settings, system, user, fmt=None, temperature=None, think=None, model=None):
+    """think: None = do not send it (the model's default); True/False, or "low"/"medium"/"high" for models that take a
+    level (gpt-oss). model overrides settings["model"] (the glossary review can use another model than the polisher)."""
     url = (settings.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
     body = {
-        "model": settings.get("model"),
+        "model": model or settings.get("model"),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "stream": False,
         "options": {"temperature": float(settings.get("temperature", 0.4) if temperature is None else temperature),
@@ -124,12 +127,35 @@ def ollama_chat(settings, system, user, fmt=None, temperature=None):
         body["keep_alive"] = settings["keep_alive"]
     if fmt:
         body["format"] = fmt
+    if think is not None:
+        body["think"] = think
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=float(settings.get("timeout_sec", 900))) as r:
         data = json.loads(r.read().decode("utf-8", "replace"))
     content = ((data.get("message") or {}).get("content") or "")
     content = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I)
     return content.strip(), data.get("done_reason") or ""
+
+
+def ollama_show(url, model, timeout=15):
+    """/api/show for one model (capabilities, details). {} when Ollama does not answer."""
+    try:
+        req = urllib.request.Request((url or "http://127.0.0.1:11434").rstrip("/") + "/api/show",
+                                     data=json.dumps({"model": model}).encode("utf-8"), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace")) or {}
+    except Exception:
+        return {}
+
+
+def thinking_mode(url, model):
+    """What to send as "think" for this model: "high" for models that take a level (gpt-oss), True for other thinking
+    models (Ollama capability "thinking": qwen3, deepseek-r1, magistral ...), None for models that cannot think."""
+    name = str(model or "").lower()
+    if "gpt-oss" in name:
+        return "high"
+    caps = [str(c).lower() for c in (ollama_show(url, model).get("capabilities") or [])]
+    return True if "thinking" in caps else None
 
 
 # ---------------------------------------------------------------- text helpers
@@ -424,10 +450,48 @@ def _record_gender_change(e, gc, chapter):
     return 1
 
 
-def merge_glossary(gl, found, chapter_num):
+_LABEL_TAIL = re.compile(r"^(?:[A-Z]|\d+)$")
+
+
+def auto_name_problem(name, stats=None):
+    """Why an automatically found character name is not a real name, or "" when it looks like one.
+    1.3.6: the auto-glossary used to accept anything the model listed as a character, so mum's book got 1,466 entries
+    such as "Woman A", "Her Majesty", "Eternal Life" and "The Old Man". Those are not names: they confuse the polisher
+    prompt and (before 1.3.6) changed how the reader spoke ordinary words. A name is rejected when it is
+      - a label: a role followed by a letter or number ("Woman A", "Guest B", "Thug 2"),
+      - a description starting with "The" ("The Old Man"),
+      - made only of titles/roles and ordinary English words ("Her Majesty", "Third Brother", "golden monkey").
+    A title with a real name stays: "Mrs. Gao", "Uncle Zhuang", "Sister-in-law Tian". stats = wordcheck.WordStats over
+    the chapter text, so a word the chapter itself writes in lowercase counts as English even if it is not in the list."""
+    n = re.sub(r"['\u2019]s\b", "", str(name or "").strip())
+    toks = re.findall(r"[A-Za-z]+|\d+", n)
+    if not toks:
+        return ""          # names in other scripts: nothing to judge
+    if toks[0].lower() == "the":
+        return "starts with 'The'"
+    if len(toks) >= 2 and _LABEL_TAIL.match(toks[-1]):
+        return "label (role + letter/number)"
+    words_ = [t for t in toks if not t.isdigit()]
+    if words_ and all(t.lower() in wordcheck.TITLE_WORDS or wordcheck.is_ordinary_word(t, stats) for t in words_):
+        return "only titles / ordinary words"
+    return ""
+
+
+def merge_glossary(gl, found, chapter_num, text=None):
     """Merge auto-extracted entries without overwriting user-edited ones. Returns the number of new entries
-    plus the number of gender changes / suggestions stored (so a caller saves when it is above 0)."""
+    plus the number of gender changes / suggestions stored (so a caller saves when it is above 0).
+    text = the chapter text: new automatic character names are checked against it by auto_name_problem (1.3.6);
+    rejected names are not added (entries already in the glossary, and the user's own entries, are never touched)."""
     added = 0
+    stats = None
+    if text:
+        cand = []
+        for c in (found or {}).get("characters", []) or []:
+            if isinstance(c, dict):
+                cand += re.findall(r"[A-Za-z]+", str(c.get("name") or ""))
+        stats = wordcheck.WordStats(cand)
+        stats.add(text)
+    rejected = []
     by_name = {_key(c.get("name")): c for c in gl.setdefault("characters", [])}
     for c in (found or {}).get("characters", []) or []:
         if not isinstance(c, dict):
@@ -445,6 +509,10 @@ def merge_glossary(gl, found, chapter_num):
                     if v and (not (e.get(f) or "").strip() or (e.get(f) or "").lower() == "unknown"):
                         e[f] = v[:200]
             added += _record_gender_change(e, c.get("gender_change"), chapter_num)
+            continue
+        why = auto_name_problem(name, stats)
+        if why:
+            rejected.append("%s (%s)" % (name, why))
             continue
         e = {"name": name, "gender": str(c.get("gender") or "").strip()[:20], "pronouns": str(c.get("pronouns") or "").strip()[:30],
              "notes": str(c.get("notes") or "").strip()[:200], "auto": True, "first_ch": chapter_num, "seen": 1}
@@ -467,6 +535,11 @@ def merge_glossary(gl, found, chapter_num):
         gl["terms"].append(e)
         by_src[k] = e
         added += 1
+    if rejected:
+        try:
+            print("auto-glossary ch %s: not added as characters: %s" % (chapter_num, "; ".join(rejected)), flush=True)
+        except Exception:
+            pass
     return added
 
 
@@ -806,6 +879,7 @@ JOB = {"running": False, "slug": None, "state": "idle", "current_ch": None, "cur
        "total_in_run": 0, "errors_in_run": 0, "avg_sec_per_ch": None, "eta_sec": None, "last_error": "", "message": "",
        "started": None, "finished": None, "range": None}
 _STOP = threading.Event()
+BUSY_CHECKS = []   # other background jobs (glossary review) register a function returning "why not" or ""
 _THREAD = None
 
 
@@ -827,6 +901,10 @@ def start_job(slug, start_ch=None, end_ch=None, force=False):
     with _LOCK:
         if JOB.get("running"):
             raise RuntimeError("a job is already running (%s); stop it first" % JOB.get("slug"))
+        for check in BUSY_CHECKS:
+            msg = check()
+            if msg:
+                raise RuntimeError(msg)
         proj = load_project(slug)
         if not proj:
             raise KeyError(slug)
@@ -870,7 +948,7 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
         if found:
             with _LOCK:
                 gl2 = load_glossary(slug)  # re-read so a user edit made meanwhile wins
-                if merge_glossary(gl2, found, num):
+                if merge_glossary(gl2, found, num, src):
                     save_glossary(slug, gl2, machine=True)
                 gl = gl2
     chunks = chunk_text(src, settings.get("chunk_words", 1400))

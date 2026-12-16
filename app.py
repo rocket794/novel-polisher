@@ -7,6 +7,7 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 
 import polisher as P
+import glossary_review as GR
 import listen
 
 app = Flask(__name__, template_folder=str(P.APP_DIR / "templates"))
@@ -217,6 +218,55 @@ def api_glossary_clear(slug):
     except RuntimeError as e:
         return err(e, 409)
     return jsonify({"ok": True, "glossary": gl})
+
+
+@app.get("/api/projects/<slug>/glossary/review")
+def api_review_status(slug):
+    _proj_or_404(slug)
+    return jsonify(dict(GR.status(slug), ok=True))
+
+
+@app.post("/api/projects/<slug>/glossary/review/start")
+def api_review_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    try:
+        return jsonify(dict(GR.start(slug, d.get("model")), ok=True))
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+
+
+@app.post("/api/projects/<slug>/glossary/review/stop")
+def api_review_stop(slug):
+    _proj_or_404(slug)
+    GR.stop()
+    return jsonify(dict(GR.status(slug), ok=True))
+
+
+@app.post("/api/projects/<slug>/glossary/review/reset")
+def api_review_reset(slug):
+    _proj_or_404(slug)
+    try:
+        return jsonify(dict(GR.reset(slug), ok=True))
+    except RuntimeError as e:
+        return err(e, 409)
+
+
+@app.post("/api/projects/<slug>/glossary/review/apply")
+def api_review_apply(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    try:
+        return jsonify({"ok": True, "result": GR.apply(slug, d.get("keys") or [])})
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+
+
+@app.get("/api/glossary_review/model_info")
+def api_review_model_info():
+    model = request.args.get("model") or ""
+    url = request.args.get("url") or P.default_settings().get("ollama_url", "http://127.0.0.1:11434")
+    return jsonify({"ok": True, "model": model, "think": P.thinking_mode(url, model) if model else None})
 
 
 @app.post("/api/projects/<slug>/export")

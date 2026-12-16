@@ -17,6 +17,7 @@ from urllib.parse import quote
 from flask import Blueprint, abort, current_app, jsonify, request, send_from_directory, Response
 
 import polisher as P
+import wordcheck
 
 bp = Blueprint("listen", __name__)
 
@@ -168,12 +169,10 @@ _ZERO = {"yi": "ee", "ya": "yah", "ye": "yeh", "yao": "yow", "you": "yoh", "yan"
          "a": "ah", "o": "aw", "e": "uh", "ai": "eye", "ei": "ay", "ao": "ow", "ou": "oh", "an": "ahn", "en": "un",
          "ang": "ahng", "eng": "ung", "er": "ar"}
 _FIXES = {"zheng": "jerng"}   # "Jung" would be read as the German name ("yung")
-_ENGLISH = {"long", "fan", "man", "men", "ran", "hang", "sang", "tang", "bin", "pin", "tin", "din", "gin", "hen", "pen",
-            "ten", "den", "ban", "can", "pan", "wan", "ken", "he", "she", "me", "an", "in", "a", "o", "e", "bo", "mo",
-            "lady", "sister", "brother", "young", "master", "miss", "mrs", "mr", "old", "big", "little", "the", "of",
-            "king", "sing", "ding", "ping", "wing", "bang", "gang", "lane", "line", "chin", "shin", "sun", "gun", "run",
-            "nun", "bun", "fun", "tea", "die", "tie", "lie", "pie", "hue", "cue", "sue", "bay", "may", "say", "way",
-            "gay", "hay", "lay", "pay", "ray", "say", "you", "yang", "ah", "oh", "ha", "la", "ma", "pa", "na", "da"}
+# 1.3.6: the hand-written _ENGLISH list (words never to respell) is gone. Whether a name word is an ordinary English
+# word is now decided from the book's own text by wordcheck.is_ordinary_word (see auto_names). Before, any glossary
+# name word that happened to split into pinyin syllables was respelled everywhere in the book: "Her Majesty" made
+# every "her" say "Har", "Woman A" made "woman" say "Waw-mahn", "Eternal Life" made "life" say "Lee-fuh".
 
 
 def _syllables():
@@ -296,10 +295,13 @@ def respelling_ok(text):
     return not any(looks_spelled_out(w) for w in re.findall(r"[A-Za-z]+", text or ""))
 
 
-def respell(word):
-    """'Xiao' -> 'Shee-ow', 'Lingran' -> 'Ling-rahn'. None if the word is not plain pinyin, or if the respelling
+def respell(word, stats=None):
+    """'Xiao' -> 'Shee-ow', 'Lingran' -> 'Ling-rahn'. None if the word is not plain pinyin, if it is an ordinary English
+    word (wordcheck.is_ordinary_word, with the book's own text as evidence when stats is given), or if the respelling
     would be spelled out letter by letter (then the name is left as it is written)."""
-    if not word or not word[0].isupper() or not word.isalpha() or word.lower() in _ENGLISH:
+    if not word or not word[0].isupper() or not word.isalpha():
+        return None
+    if wordcheck.is_ordinary_word(word, stats):
         return None
     segs = _segment(word)
     if not segs:
@@ -309,15 +311,69 @@ def respell(word):
     return out if respelling_ok(out) else None
 
 
+BOOK_SAMPLE_CHAPTERS = 400     # chapters read (evenly spread) to see how the book itself writes a word
+_AUTO_CACHE = {}
+
+
+def _sample_nums(nums, n=BOOK_SAMPLE_CHAPTERS):
+    if len(nums) <= n:
+        return list(nums)
+    step = len(nums) / float(n)
+    return [nums[int(i * step)] for i in range(n)]
+
+
+def book_word_stats(slug, words):
+    """wordcheck.WordStats for these words over the book's polished chapters (the text the reader speaks), or over the
+    original chapters when nothing is polished yet. None if the book has no readable text."""
+    proj = P.load_project(slug) or {}
+    chs = proj.get("chapters", [])
+    done = [int(c["num"]) for c in chs if c.get("status") == "done"]
+    paths = [P.pol_path(slug, n) for n in _sample_nums(done)] if done else \
+        [P.src_path(slug, n) for n in _sample_nums([int(c["num"]) for c in chs])]
+    st = wordcheck.WordStats(words)
+    for path in paths:
+        try:
+            st.add(P.read_text(path))
+        except Exception:
+            pass
+    return st if st.texts else None
+
+
+def _auto_key(slug):
+    def mt(path):
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+    proj = P.load_project(slug) or {}
+    done = sum(1 for c in proj.get("chapters", []) if c.get("status") == "done")
+    return (mt(P.pdir(slug) / "glossary.json"), done // 25, len(proj.get("chapters", [])))
+
+
 def auto_names(slug):
+    """Automatic pinyin respellings for the name words of the glossary characters: {word: respelling}. A word the book
+    itself writes as an ordinary lowercase word is never respelled (wordcheck.is_ordinary_word), so glossary entries
+    such as "Her Majesty", "Woman A" or "Eternal Life" can no longer change how "her", "woman" or "life" are spoken.
+    Cached per book until the glossary changes or more chapters are polished."""
+    key = _auto_key(slug)
+    hit = _AUTO_CACHE.get(slug)
+    if hit and hit[0] == key:
+        return OrderedDict(hit[1])
     gl = P.load_glossary(slug)
     names = [c.get("target") or c.get("name") for c in gl.get("characters", [])]
-    out = OrderedDict()
+    toks = []
     for n in names:
         for tok in re.findall(r"[A-Za-z]+", str(n or "")):
-            r = respell(tok)
-            if r and tok not in out:
-                out[tok] = r
+            if tok[:1].isupper() and tok not in toks:
+                toks.append(tok)
+    cand = [t for t in toks if t.isalpha() and _segment(t)]
+    stats = book_word_stats(slug, cand) if cand else None
+    out = OrderedDict()
+    for tok in cand:
+        r = respell(tok, stats)
+        if r:
+            out[tok] = r
+    _AUTO_CACHE[slug] = (key, list(out.items()))
     return out
 
 
@@ -330,24 +386,34 @@ def _norm_name(s):
 def apply_pron(slug, text, use_auto, extra=None):
     """Replace names in the text by their pronunciation: the saved list of this book first, then (if use_auto) the
     automatic Chinese-name spellings. extra = [(name, say)] typed in the panel but not saved yet: it replaces a saved
-    entry with the same name (used by Try, so Try speaks exactly what the reader will say)."""
+    entry with the same name (used by Try, so Try speaks exactly what the reader will say).
+    Saved/typed rows match in any case. Automatic spellings (1.3.6) only replace the word when it is written with a
+    capital letter, as a name is: an automatic "Song" never changes "a song"."""
     pairs = [(e["name"], e["say"]) for e in load_pron(slug) if e.get("say")] if slug else []
     if extra:
         typed = [(str(n).strip(), str(s or "").strip()) for n, s in extra if str(n or "").strip()]
         skip = {_norm_name(n) for n, _ in typed}
         pairs = [p for p in pairs if _norm_name(p[0]) not in skip] + [p for p in typed if p[1]]
     explicit = {_norm_name(n) for n, _ in pairs}
+    auto = []
     if use_auto and slug:
-        pairs += [(n, s) for n, s in auto_names(slug).items() if _norm_name(n) not in explicit]
-    if not pairs or not text:
+        auto = [(n, s) for n, s in auto_names(slug).items() if _norm_name(n) not in explicit]
+    if not (pairs or auto) or not text:
         return text
     lookup = {}
-    for n, s in pairs:
+    for n, s in pairs + auto:
         lookup.setdefault(_norm_name(n), s)
-    names = sorted({n for n, _ in pairs}, key=lambda n: -len(n))
-    parts = [re.escape(re.sub(r"\s+", " ", n.replace("\u2019", "'"))).replace("\\ ", r"\s+").replace("'", "['\u2019]") for n in names]
+    auto_names_set = {n for n, _ in auto}
+
+    def part(n):
+        p = re.escape(re.sub(r"\s+", " ", n.replace("\u2019", "'"))).replace("\\ ", r"\s+").replace("'", "['\u2019]")
+        if n in auto_names_set and n[:1].isalpha():
+            # first letter must be the capital: (?-i:X) switches case-insensitive matching off for that letter
+            p = "(?-i:%s)%s" % (re.escape(n[0].upper()), p[len(re.escape(n[0])):])
+        return p
+    names = sorted({n for n, _ in pairs + auto}, key=lambda n: -len(n))
     # one pass over the text, so a respelling is never matched again by another name; letters on either side = not a match
-    rx = re.compile(r"(?<![^\W\d_])(?:%s)(?![^\W\d_])" % "|".join(parts), re.IGNORECASE)
+    rx = re.compile(r"(?<![^\W\d_])(?:%s)(?![^\W\d_])" % "|".join(part(n) for n in names), re.IGNORECASE)
     return rx.sub(lambda m: lookup.get(_norm_name(m.group(0)), m.group(0)), text)
 
 

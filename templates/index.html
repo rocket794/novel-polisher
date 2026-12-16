@@ -241,6 +241,19 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <button id="saveGloss" class="primary">Save glossary</button>
   <button id="clearGloss" class="danger" title="Remove all glossary entries so auto-glossary rebuilds them on the next run">Clear glossary</button>
   <span class="muted" style="margin-left:10px">Rows you edit become your own entries; auto-glossary never overwrites them.</span>
+  <div class="card" id="grCard" style="margin-top:14px">
+    <h3>Review glossary with a model</h3>
+    <p class="muted">A model checks every automatic character entry, one at a time, and suggests removing labels and titles that are not names ("Woman A", "Her Majesty"), renaming badly written names, or fixing a wrong gender. Nothing changes until you tick suggestions and press Apply. A backup of the glossary is saved first. Stop any time; Start goes on where it stopped.</p>
+    <div class="row">
+      <label>Model <select id="grModel"></select></label>
+      <button id="grStart" class="primary">Start review</button>
+      <button id="grStop">Stop</button>
+      <button id="grReset" title="Forget all review results and start from the first entry next time">Start over</button>
+    </div>
+    <div id="grHint" class="muted"></div>
+    <div id="grProg" class="muted" style="margin:6px 0"></div>
+    <div id="grProps"></div>
+  </div>
 </div>
 <div id="listen-page" class="page"></div>
 <div id="export-page" class="page">
@@ -675,5 +688,107 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   if (window.S && window.S.gloss && typeof window.renderGlossary === "function") window.renderGlossary();
 })();
 </script>
+<script id="gr-script">
+/* 1.3.6 Review glossary: a model checks each automatic character entry; proposals are applied only when ticked */
+(function () {
+  var GR = { poll: null, props: [], last: null };
+  function slug() { return (window.S && S.slug) || ""; }
+  function base() { return "/api/projects/" + encodeURIComponent(slug()) + "/glossary/review"; }
+  function hint(m) {
+    if (!m) { $("grHint").textContent = ""; return; }
+    fetch("/api/glossary_review/model_info?model=" + encodeURIComponent(m)).then(function (r) { return r.json(); }).then(function (j) {
+      if ($("grModel").value !== m) return;
+      var t = j.think;
+      $("grHint").textContent = t === "high" ? "This model thinks before it answers (set to: think hard). Good for this job; slower."
+        : t === true ? "This model thinks before it answers. Good for this job; slower."
+        : "This model cannot think before answering (Mistral Small is one of these). A thinking model such as gpt-oss, qwen3 or magistral gives better answers here.";
+    }).catch(function () { $("grHint").textContent = ""; });
+  }
+  function loadModelsGR() {
+    return fetch("/api/models").then(function (r) { return r.json(); }).then(function (j) {
+      var proj = (window.S && S.proj && S.proj.settings && S.proj.settings.model) || "";
+      var cur = $("grModel").value || (GR.last && GR.last.running && GR.last.model) || proj;
+      var names = (j.models || []).map(function (m) { return m.name; });
+      if (cur && names.indexOf(cur) < 0) names.unshift(cur);
+      $("grModel").innerHTML = names.map(function (n) { return "<option>" + esc(n) + "</option>"; }).join("");
+      $("grModel").value = cur;
+      hint($("grModel").value);
+    });
+  }
+  function change(p) {
+    if (p.action === "remove") return "remove";
+    if (p.action === "rename") return "rename to <b>" + esc(p.new_name) + "</b>" + (p.gender ? " (" + esc(p.gender) + ", " + esc(p.pronouns) + ")" : "");
+    if (p.action === "fix_gender") return esc(p.cur_gender || "?") + " &rarr; <b>" + esc(p.gender) + "</b> (" + esc(p.pronouns) + ")";
+    return esc(p.action);
+  }
+  function render(j) {
+    GR.last = j;
+    var run = !!(j.running && j.slug === slug());
+    $("grStart").disabled = run; $("grStop").disabled = !run; $("grReset").disabled = run; $("grModel").disabled = run;
+    $("grStart").textContent = (j.reviewed_total && j.reviewed_total < j.auto_total) ? "Resume review" : "Start review";
+    var t = "Reviewed " + (j.reviewed_total || 0) + " of " + (j.auto_total || 0) + " automatic characters.";
+    if (run) t += " Now: " + (j.current || "...") + " (" + j.done + "/" + j.total + " this run" + (j.eta_sec != null ? ", about " + fmtTime(j.eta_sec) + " left" : "") + ").";
+    if (j.message && j.slug === slug()) t += " " + j.message + ".";
+    if (j.last_error && j.slug === slug()) t += " Last error: " + j.last_error;
+    $("grProg").textContent = t;
+    var props = j.proposals || [];
+    var sig = props.map(function (p) { return p.key + p.action + p.new_name + p.gender; }).join("|");
+    if (sig === GR.sig) return;
+    GR.sig = sig; GR.props = props;
+    if (!props.length) { $("grProps").innerHTML = "<p class='muted'>No suggestions yet.</p>"; return; }
+    var counts = {};
+    props.forEach(function (p) { counts[p.action] = (counts[p.action] || 0) + 1; });
+    $("grProps").innerHTML = "<p>" + props.length + " suggestions (" + Object.keys(counts).map(function (k) { return counts[k] + " " + k.replace("_", " "); }).join(", ") + ")." +
+      " <button id='grAll'>Tick all</button> <button id='grNone'>Untick all</button> <button id='grApply' class='primary'>Apply ticked</button></p>" +
+      "<table><thead><tr><th style='width:30px'></th><th style='width:22%'>Entry</th><th style='width:22%'>Change</th><th>Why</th><th style='width:60px'>Ch.</th></tr></thead><tbody>" +
+      props.map(function (p, i) {
+        return "<tr><td><input type='checkbox' class='grTick' data-i='" + i + "'></td><td>" + esc(p.name) + "</td><td>" + change(p) + "</td><td>" + esc(p.reason) + "</td><td>" + esc(p.first_ch || "") + "</td></tr>";
+      }).join("") + "</tbody></table>";
+    $("grAll").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick"), function (c) { c.checked = true; }); };
+    $("grNone").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick"), function (c) { c.checked = false; }); };
+    $("grApply").onclick = applyTicked;
+  }
+  function refreshGR() {
+    if (!slug()) return Promise.resolve();
+    return api("GET", base()).then(function (j) {
+      render(j);
+      var run = !!(j.running && j.slug === slug());
+      if (run && !GR.poll) GR.poll = setInterval(refreshGR, 3000);
+      if (!run && GR.poll) { clearInterval(GR.poll); GR.poll = null; }
+    }).catch(function (e) { $("grProg").textContent = e.message; });
+  }
+  function applyTicked() {
+    var keys = [].filter.call(document.querySelectorAll(".grTick"), function (c) { return c.checked; })
+      .map(function (c) { return GR.props[+c.dataset.i].key; });
+    if (!keys.length) { banner("Tick the suggestions to apply first."); return; }
+    if (window.S && S.dirty) { banner("Save or reload the glossary first."); return; }
+    if (!confirm("Apply " + keys.length + " suggestion(s) to the glossary? A backup is saved first.")) return;
+    api("POST", base() + "/apply", { keys: keys }).then(function (j) {
+      var r = j.result;
+      banner("Applied: " + r.remove + " removed, " + r.rename + " renamed, " + r.merged + " merged into an existing entry, " + r.fix_gender + " gender fixed" +
+        (r.skipped ? ", " + r.skipped + " skipped (changed since the review)" : "") + ". Backup: glossary_backups/" + r.backup, "info");
+      GR.sig = null;
+      if (typeof loadGlossary === "function") loadGlossary();
+      if (typeof refresh === "function") refresh(false);
+      refreshGR();
+    }).catch(function (e) { banner(e.message); });
+  }
+  $("grModel").onchange = function () { hint(this.value); };
+  $("grStart").onclick = function () {
+    api("POST", base() + "/start", { model: $("grModel").value }).then(function (j) { GR.sig = null; render(j); refreshGR(); })
+      .catch(function (e) { banner(e.message); });
+  };
+  $("grStop").onclick = function () { api("POST", base() + "/stop", {}).then(refreshGR).catch(function (e) { banner(e.message); }); };
+  $("grReset").onclick = function () {
+    if (!confirm("Forget all review results for this book? Suggestions you did not apply are lost; the glossary itself is not changed.")) return;
+    api("POST", base() + "/reset", {}).then(function (j) { GR.sig = null; render(j); }).catch(function (e) { banner(e.message); });
+  };
+  [].forEach.call(document.querySelectorAll(".tab"), function (t) {
+    if (t.dataset.tab !== "glossary-page") return;
+    t.addEventListener("click", function () { GR.sig = null; $("grModel").value = ""; loadModelsGR(); refreshGR(); });
+  });
+  $("project").addEventListener("change", function () { GR.sig = null; $("grModel").value = ""; setTimeout(function () { loadModelsGR(); refreshGR(); }, 800); });
+})();
+<\/script>
 </body>
 </html>

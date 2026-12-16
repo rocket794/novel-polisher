@@ -296,16 +296,20 @@ def _create_icon(size=32):
     bmi.biCompression = 0         # BI_RGB
     bits = ctypes.c_void_p()
     gdi32.CreateDIBSection.restype = wt.HBITMAP
+    gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
     hbm_color = gdi32.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     if not hbm_color or not bits:
         return None
     px = _icon_pixels(size)
     ctypes.memmove(bits, px, len(px))
     gdi32.CreateBitmap.restype = wt.HBITMAP
+    gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wt.UINT, wt.UINT, ctypes.c_void_p]
     hbm_mask = gdi32.CreateBitmap(size, size, 1, 1, None)
     info = _ICONINFO(True, 0, 0, hbm_mask, hbm_color)
     user32.CreateIconIndirect.restype = wt.HICON
+    user32.CreateIconIndirect.argtypes = [ctypes.POINTER(_ICONINFO)]
     hicon = user32.CreateIconIndirect(ctypes.byref(info))
+    gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
     gdi32.DeleteObject(hbm_color)
     gdi32.DeleteObject(hbm_mask)
     return hicon

@@ -1553,7 +1553,16 @@ def launch_polisher(mode, port, quiet_browser):
         # 1.3.4: NovelPolisher.exe has no console window any more (it shows a tray icon instead)
         return subprocess.Popen([str(APP_DIR / EXE_NAME)], cwd=str(APP_DIR), env=env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return subprocess.Popen([sys.executable, str(APP_DIR / "app.py")], cwd=str(APP_DIR), env=env)
+    # 1.3.5: the source install also runs without a console window (app.py shows the tray icon).
+    # Start it with pythonw.exe, detached, so it does not live in the launcher's console window and
+    # keeps running when that window (or the terminal tab) is closed.
+    env["POLISHER_BACKGROUND"] = "1"
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen([str(pyw if pyw.exists() else exe), str(APP_DIR / "app.py")], cwd=str(APP_DIR), env=env,
+                            creationflags=flags, close_fds=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def step_start(mode, port):
@@ -1652,14 +1661,10 @@ def run_gui(args, settings, mode, port):
         srv.server_close()
     if proc is None:
         return 1
-    if mode == "exe":
-        if proc.poll() is not None and not port_in_use(port):
-            wait_enter()
-        return 0
-    try:
-        return proc.wait()
-    except KeyboardInterrupt:
-        return 0
+    # 1.3.5: source installs are detached too, so the launcher does not wait for the app any more
+    if proc.poll() is not None and not port_in_use(port):
+        wait_enter()
+    return 0
 
 
 # ---------------------------------------------------------------- main flow

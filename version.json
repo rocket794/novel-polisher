@@ -1,11 +1,12 @@
 {
-  "version": "1.3.4",
-  "tag": "v1.3.4",
+  "version": "1.3.5",
+  "tag": "v1.3.5",
   "released": "2026-12-16",
   "notes": [
-    "No black window anymore. The Polisher now runs in the background and sits as a small icon by the clock (bottom right, sometimes under the little arrow ^).",
+    "No black window anymore, also when Novel Polisher is started from run.bat or update_and_run.bat (not only the .exe version).",
+    "The Polisher runs in the background and sits as a small icon by the clock (bottom right, sometimes under the little arrow ^).",
     "Right-click that icon and choose 'Open Novel Polisher' to see the page again, or 'Quit' when you are done. Double-clicking the icon opens the page too.",
-    "Closing the browser tab does not stop the Polisher, and closing other windows cannot stop it anymore.",
+    "Closing the terminal window or the browser tab does not stop the Polisher anymore.",
     "If you start Novel Polisher while it is already running, it just opens the page again."
   ],
   "exe": {

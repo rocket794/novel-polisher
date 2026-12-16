@@ -246,8 +246,7 @@ def api_download(slug, filename):
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("POLISHER_PORT", "5050"))
-    for d in (P.PROJECTS_DIR, P.EXPORTS_DIR, P.UPLOADS_DIR):
-        d.mkdir(parents=True, exist_ok=True)
-    print("Novel Polisher on http://127.0.0.1:%d" % port)
-    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+    # 1.3.5: the source install starts like the .exe - no console window, tray icon by the clock, one instance.
+    # (Before, this ran Flask in the console window, so closing that window stopped the Polisher.)
+    import desktop_entry
+    desktop_entry.run()

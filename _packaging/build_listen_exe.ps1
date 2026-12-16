@@ -12,7 +12,7 @@ try {
         --add-data "$Src\templates;templates" `
         --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer `
         --collect-data language_tags --collect-data segments --collect-data csvw --collect-all onnxruntime `
-        --hidden-import listen --hidden-import pystray._win32 --hidden-import PIL.ImageDraw `
+        --hidden-import listen --hidden-import desktop_entry --hidden-import pystray._win32 --hidden-import PIL.ImageDraw `
         --distpath "$Out" --workpath "$Work" --specpath "$Work" `
         portable_entry.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed ($LASTEXITCODE)" }

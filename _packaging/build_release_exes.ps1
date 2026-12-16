@@ -52,9 +52,9 @@ function Build($py, $src, $name, $extra, $window = "--windowed") {
     } finally { Pop-Location }
     return (Join-Path $out ($name + ".exe"))
 }
-$l = Build $VenvListen $SrcL "NovelPolisher" @("--add-data", "$SrcL\templates;templates", "--collect-all", "kokoro_onnx", "--collect-all", "espeakng_loader", "--collect-all", "phonemizer", "--collect-data", "language_tags", "--collect-data", "segments", "--collect-data", "csvw", "--collect-all", "onnxruntime", "--hidden-import", "listen", "--hidden-import", "pystray._win32", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageDraw", "portable_entry.py")
+$l = Build $VenvListen $SrcL "NovelPolisher" @("--add-data", "$SrcL\templates;templates", "--collect-all", "kokoro_onnx", "--collect-all", "espeakng_loader", "--collect-all", "phonemizer", "--collect-data", "language_tags", "--collect-data", "segments", "--collect-data", "csvw", "--collect-all", "onnxruntime", "--hidden-import", "listen", "--hidden-import", "desktop_entry", "--hidden-import", "pystray._win32", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageDraw", "portable_entry.py")
 Copy-Item $l (Join-Path $Rel "NovelPolisher-listen.exe")
-$p = Build $PlainPython $SrcP "NovelPolisher" @("--add-data", "$SrcP\templates;templates", "--hidden-import", "pystray._win32", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageDraw", "portable_entry.py")
+$p = Build $PlainPython $SrcP "NovelPolisher" @("--add-data", "$SrcP\templates;templates", "--hidden-import", "desktop_entry", "--hidden-import", "pystray._win32", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageDraw", "portable_entry.py")
 Copy-Item $p (Join-Path $Rel "NovelPolisher-plain.exe")
 Copy-Item (Join-Path $Repo "updater.py") $SrcU
 $u = Build $PlainPython $SrcU "Updater" @("--hidden-import", "certifi", "--collect-data", "certifi", "--hidden-import", "truststore", "updater.py")

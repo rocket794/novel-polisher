@@ -19,7 +19,7 @@ Copy-Item (Join-Path $Live "templates") (Join-Path $Src "templates") -Recurse -F
 Push-Location $Src
 try {
     python -m PyInstaller --noconfirm --clean --onefile --windowed --name NovelPolisher `
-        --add-data "$Src\templates;templates" --hidden-import pystray._win32 --hidden-import PIL.ImageDraw `
+        --add-data "$Src\templates;templates" --hidden-import desktop_entry --hidden-import pystray._win32 --hidden-import PIL.ImageDraw `
         --distpath "$Out" --workpath "$Work" --specpath "$Work" `
         portable_entry.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed ($LASTEXITCODE)" }

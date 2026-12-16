@@ -9,7 +9,7 @@ $Src = Join-Path $Pkg "gender_src_listen"; $Out = Join-Path $Pkg "gender_exe_lis
 New-Item -ItemType Directory -Force -Path $Out, $Work | Out-Null
 Push-Location $Src
 try {
-    & $PyL -m PyInstaller --noconfirm --clean --onefile --console --name NovelPolisher --add-data "$Src\templates;templates" --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer --collect-data language_tags --collect-data segments --collect-data csvw --collect-all onnxruntime --hidden-import listen --distpath "$Out" --workpath "$Work" --specpath "$Work" portable_entry.py
+    & $PyL -m PyInstaller --noconfirm --clean --onefile --windowed --name NovelPolisher --add-data "$Src\templates;templates" --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer --collect-data language_tags --collect-data segments --collect-data csvw --collect-all onnxruntime --hidden-import listen --hidden-import pystray._win32 --hidden-import PIL.ImageDraw --distpath "$Out" --workpath "$Work" --specpath "$Work" portable_entry.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller (listen) failed ($LASTEXITCODE)" }
 } finally { Pop-Location }
 
@@ -17,7 +17,7 @@ $Src = Join-Path $Pkg "gender_src_plain"; $Out = Join-Path $Pkg "gender_exe_plai
 New-Item -ItemType Directory -Force -Path $Out, $Work | Out-Null
 Push-Location $Src
 try {
-    python -m PyInstaller --noconfirm --clean --onefile --console --name NovelPolisher --add-data "$Src\templates;templates" --distpath "$Out" --workpath "$Work" --specpath "$Work" portable_entry.py
+    python -m PyInstaller --noconfirm --clean --onefile --windowed --name NovelPolisher --add-data "$Src\templates;templates" --hidden-import pystray._win32 --hidden-import PIL.ImageDraw --distpath "$Out" --workpath "$Work" --specpath "$Work" portable_entry.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller (plain) failed ($LASTEXITCODE)" }
 } finally { Pop-Location }
 Get-Item (Join-Path $Pkg "gender_exe_listen\NovelPolisher.exe"), (Join-Path $Pkg "gender_exe_plain\NovelPolisher.exe") | Select-Object FullName, Length

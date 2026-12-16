@@ -841,7 +841,8 @@ def start_exe(updated_msgs):
     exe = APP_DIR / EXE_NAME
     log("Starting Novel Polisher (%s) - it opens http://127.0.0.1:%s" % (exe.name, port))
     try:
-        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        # 1.3.4: NovelPolisher.exe has no console window any more (it shows a tray icon instead)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen([str(exe)], cwd=str(APP_DIR), creationflags=flags)
     except OSError as e:
         log("Could not start %s: %s" % (exe, e))
@@ -852,6 +853,58 @@ def start_exe(updated_msgs):
         time.sleep(6)       # leave the update messages readable for a moment
     return 0
 
+
+# ---------------------------------------------------------------- console (Updater.exe is built without a console since 1.3.4)
+_NO_CONSOLE = {"on": False}      # set when the windowed .exe started without console streams
+
+
+def _has_console_streams():
+    try:
+        return not _NO_CONSOLE["on"] and sys.stdout is not None and sys.stdin is not None
+    except Exception:
+        return False
+
+
+def ensure_console():
+    """Windowed Updater.exe: attach to the console it was started from, or open a new console window,
+    so the --console / fallback / --check flows can print and ask questions as before."""
+    if os.name != "nt" or not FROZEN or _has_console_streams():
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        attached = bool(k32.AttachConsole(-1))          # ATTACH_PARENT_PROCESS (started from a command prompt)
+        if not attached:
+            attached = bool(k32.AllocConsole())         # double-clicked: give it its own window
+        if not attached:
+            return
+        _NO_CONSOLE["on"] = False
+        try:
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+            sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            pass
+        try:
+            sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
+def guard_streams():
+    """Without a console, sys.stdout/stderr/stdin are None in a windowed .exe; make print()/input() harmless."""
+    try:
+        if sys.stdout is None or sys.stderr is None:
+            _NO_CONSOLE["on"] = True
+        if sys.stdout is None:
+            sys.stdout = io.StringIO()
+        if sys.stderr is None:
+            sys.stderr = io.StringIO()
+        if sys.stdin is None:
+            sys.stdin = io.StringIO()
+    except Exception:
+        pass
 
 def wait_enter():
     try:
@@ -1497,8 +1550,9 @@ def launch_polisher(mode, port, quiet_browser):
     if quiet_browser:
         env["POLISHER_NO_BROWSER"] = "1"     # the setup page opens it, so the program must not open a second tab
     if mode == "exe":
+        # 1.3.4: NovelPolisher.exe has no console window any more (it shows a tray icon instead)
         return subprocess.Popen([str(APP_DIR / EXE_NAME)], cwd=str(APP_DIR), env=env,
-                                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return subprocess.Popen([sys.executable, str(APP_DIR / "app.py")], cwd=str(APP_DIR), env=env)
 
 
@@ -1514,7 +1568,7 @@ def step_start(mode, port):
     t0 = time.time()
     while not port_in_use(port):
         if proc.poll() is not None:
-            step("start", "error", "Novel Polisher closed right after starting (see its window for the reason).")
+            step("start", "error", "Novel Polisher closed right after starting (see polisher.log next to NovelPolisher.exe for the reason).")
             return proc
         if time.time() - t0 > 180:
             step("start", "error", "Novel Polisher did not answer on port %d after 3 minutes." % port)
@@ -1723,14 +1777,23 @@ def main():
     ap.add_argument("--check", action="store_true", help="only check for a newer version")
     ap.add_argument("--console", action="store_true", help="no setup page: only update and start, in this window (old behaviour)")
     ap.add_argument("--dir", metavar="FOLDER", help="the Novel Polisher folder to update (default: this program's folder)")
+    guard_streams()     # windowed Updater.exe: stdout/stderr/stdin can be None
     args = ap.parse_args()
     if args.dir:
         set_app_dir(args.dir)
     mode = install_mode()
     if not mode:
-        print("No Novel Polisher was found in %s. Put %s next to NovelPolisher.exe (or app.py)." % (APP_DIR, "Updater.exe" if FROZEN else "updater.py"))
-        if FROZEN:
-            wait_enter()
+        msg = "No Novel Polisher was found in %s. Put %s next to NovelPolisher.exe (or app.py)." % (APP_DIR, "Updater.exe" if FROZEN else "updater.py")
+        if FROZEN and not _has_console_streams():
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None, msg, "Novel Polisher", 0x10)
+            except Exception:
+                pass
+        else:
+            print(msg)
+            if FROZEN:
+                wait_enter()
         return 1
     cleanup_old_updater()
     settings = load_settings()
@@ -1739,7 +1802,7 @@ def main():
         log("Novel Polisher already seems to be open (port %d is in use), so nothing is updated or started now." % port)
         try:
             webbrowser.open("http://127.0.0.1:%d" % port)
-            log("Opened it in the browser. Close its black window first if you want to update.")
+            log("Opened it in the browser. To update, quit Novel Polisher first (right-click its icon by the clock, then Quit).")
             if FROZEN:
                 time.sleep(4)
         except Exception:
@@ -1750,7 +1813,10 @@ def main():
         rc = run_gui(args, settings, mode, port)
         if rc is not None:
             return rc
+        ensure_console()        # windowed Updater.exe: the fallback flow needs a window to print in and ask
         log("The browser could not be opened - continuing in this window instead.")
+    else:
+        ensure_console()        # windowed Updater.exe started with --console / --check / --dry-run ...
     log_size = LOG_PATH.stat().st_size if LOG_PATH.is_file() else 0   # to see later whether an update ran
     if settings["mode"] == "off" and not (args.dry_run or args.check or args.from_zip):
         log("Update check is off (update_settings.json).")

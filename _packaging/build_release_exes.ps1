@@ -2,6 +2,8 @@
 #   NovelPolisher-listen.exe  (with the Listen tab, built with venv_listen)
 #   NovelPolisher-plain.exe   (without the Listen tab)
 #   Updater.exe               (updater.py from the current checkout; bundles certifi + truststore for HTTPS)
+# Since 1.3.4 NovelPolisher (listen and plain) is built --windowed (no console window; tray icon by the clock).
+# Updater.exe is --windowed too; with --console or when the browser cannot be opened it attaches to/opens a console.
 # plus assets.json (names, sizes, SHA-256) to paste into version.json under "exe".
 # Sources come from the git tag (default: v + VERSION), so the exes match exactly what source installs get.
 # Usage:  powershell -ExecutionPolicy Bypass -File .\_packaging\build_release_exes.ps1 [-Tag v1.1.0] [-VenvListen <python.exe>]
@@ -41,18 +43,18 @@ Strip (Join-Path $SrcP "app.py") @("import listen", "listen.register(app)*")
 Strip (Join-Path $SrcP "templates\index.html") @('*/listen/static/listen_tab.css*', '*data-tab="listen-page"*', '<div id="listen-page"*', '*/listen/static/listen_tab.js*')
 
 # 3. build
-function Build($py, $src, $name, $extra) {
+function Build($py, $src, $name, $extra, $window = "--windowed") {
     $out = Join-Path $src "dist"; $work = Join-Path $src "work"
     Push-Location $src
     try {
-        & $py -m PyInstaller --noconfirm --clean --onefile --console --name $name --distpath $out --workpath $work --specpath $work @extra | Out-Host
+        & $py -m PyInstaller --noconfirm --clean --onefile $window --name $name --distpath $out --workpath $work --specpath $work @extra | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $name ($LASTEXITCODE)" }
     } finally { Pop-Location }
     return (Join-Path $out ($name + ".exe"))
 }
-$l = Build $VenvListen $SrcL "NovelPolisher" @("--add-data", "$SrcL\templates;templates", "--collect-all", "kokoro_onnx", "--collect-all", "espeakng_loader", "--collect-all", "phonemizer", "--collect-data", "language_tags", "--collect-data", "segments", "--collect-data", "csvw", "--collect-all", "onnxruntime", "--hidden-import", "listen", "portable_entry.py")
+$l = Build $VenvListen $SrcL "NovelPolisher" @("--add-data", "$SrcL\templates;templates", "--collect-all", "kokoro_onnx", "--collect-all", "espeakng_loader", "--collect-all", "phonemizer", "--collect-data", "language_tags", "--collect-data", "segments", "--collect-data", "csvw", "--collect-all", "onnxruntime", "--hidden-import", "listen", "--hidden-import", "pystray._win32", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageDraw", "portable_entry.py")
 Copy-Item $l (Join-Path $Rel "NovelPolisher-listen.exe")
-$p = Build $PlainPython $SrcP "NovelPolisher" @("--add-data", "$SrcP\templates;templates", "portable_entry.py")
+$p = Build $PlainPython $SrcP "NovelPolisher" @("--add-data", "$SrcP\templates;templates", "--hidden-import", "pystray._win32", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageDraw", "portable_entry.py")
 Copy-Item $p (Join-Path $Rel "NovelPolisher-plain.exe")
 Copy-Item (Join-Path $Repo "updater.py") $SrcU
 $u = Build $PlainPython $SrcU "Updater" @("--hidden-import", "certifi", "--collect-data", "certifi", "--hidden-import", "truststore", "updater.py")

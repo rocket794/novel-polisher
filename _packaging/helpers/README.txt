@@ -25,27 +25,29 @@ EVERY DAY
 ---------
 1. Make sure Ollama is running (its small llama icon is in the tray near the clock; it normally starts with Windows).
 2. Double-click the "Novel Polisher" shortcut on the Desktop.
-   A black window opens and your browser opens by itself on http://127.0.0.1:5050
-   KEEP THE BLACK WINDOW OPEN while polishing. Closing it stops the program.
+   Your browser opens by itself on http://127.0.0.1:5050. There is no black window;
+   Novel Polisher runs in the background and shows a small icon by the clock
+   (bottom right, sometimes under the little arrow ^).
 3. In the browser, add a book, then click Start / Resume. Press Start / Resume again later and it
    continues where it stopped (finished chapters are skipped).
-4. When you are done, close the browser tab and then close the black window.
+4. When you are done, close the browser tab and quit Novel Polisher: right-click its icon
+   by the clock and choose "Quit". Closing the browser tab alone does not stop it.
 
 If the page does not open by itself, open your browser and type:  http://127.0.0.1:5050
 
 
 IF SOMETHING GOES WRONG
 -----------------------
-- "Could not start / already open": Novel Polisher is probably already running. Close all black Novel Polisher windows and try again.
+- "Could not start / already open": Novel Polisher is probably already running. Starting it again just opens the page again. To stop it, right-click its icon by the clock and choose Quit.
 - Model list is empty or errors: start Ollama (Start menu -> Ollama) and click the refresh button next to the model box.
 - Slow or stuck: close other heavy programs (games, video) so the graphics card has free memory.
 
 
 UPDATING LATER
 --------------
-- New settings/prompts (prompts.json):  close the black window, replace prompts.json in this folder with
+- New settings/prompts (prompts.json):  quit Novel Polisher (icon by the clock -> Quit), replace prompts.json in this folder with
   the new one, start the program again. No other change is needed.
-- New program version (NovelPolisher.exe):  close the black window, replace NovelPolisher.exe in this folder
+- New program version (NovelPolisher.exe):  quit Novel Polisher (icon by the clock -> Quit), replace NovelPolisher.exe in this folder
   with the new one. Do NOT delete the "projects" folder - it holds all your books and progress.
   (Windows may show the "Run anyway" box once for the new file.)
 - Backup tip: copy the "projects" and "exports" folders now and then.

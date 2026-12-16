@@ -6,7 +6,8 @@ Your books, progress and settings are not changed.
 
 SETUP (once)
 ------------
-1. Close Novel Polisher if it is open (close its black window).
+1. Close Novel Polisher if it is open (right-click its icon by the clock and choose Quit;
+   older versions: close its black window).
 2. Double-click  setup_updater.bat
    It finds the Novel Polisher folder by itself (or asks you to choose the folder with NovelPolisher.exe),
    copies Updater.exe into it, and changes the Desktop shortcut "Novel Polisher" so it starts through the updater.
@@ -32,4 +33,9 @@ GOOD TO KNOW
 - update_settings.json (appears after the first start): "mode" can be "ask", "auto" or "off".
 - updater.log shows what the updater did.
 - If Novel Polisher is already open, the shortcut just opens it in the browser and does not update.
-- Keep the small black window open while using Novel Polisher (closing it stops the program).
+- Since version 1.3.4 there is no black window anymore. Novel Polisher runs in the background and
+  shows a small icon by the clock (bottom right, sometimes under the little arrow ^).
+  Right-click the icon to "Open Novel Polisher" or "Quit". Double-clicking the icon opens the page too.
+  Closing the browser tab does not stop the program; choose Quit on the icon when you are done.
+  Starting it again while it is running just opens the page again.
+- Problems are written to polisher.log next to NovelPolisher.exe.

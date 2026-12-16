@@ -53,6 +53,8 @@ They are about 350 MB together, so they are not stored in this repository and ar
 
 ## Building the portable .exe
 
+Since 1.3.4 the portable `NovelPolisher.exe` is built without a console window (`--windowed`). It runs in the background with a tray icon by the clock ("Open Novel Polisher", "Quit"; pystray + Pillow are bundled), writes its output to `polisher.log` next to the .exe, shows a message box for fatal startup errors, and a second start while it is already running just opens the page in the browser. `Updater.exe` is windowless too; `--console` and the fallback when the browser cannot be opened attach to the parent console or open one. The tray icon is only in the .exe; `python app.py` still runs in its console.
+
 The scripts in `_packaging/` build the portable `NovelPolisher.exe` with PyInstaller:
 
 - `build_exe.ps1` builds the plain version (no Listen tab).

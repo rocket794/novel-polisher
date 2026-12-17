@@ -1,13 +1,13 @@
 {
-  "version": "1.4.4",
-  "tag": "v1.4.4",
+  "version": "1.4.5",
+  "tag": "v1.4.5",
   "released": "2026-12-17",
   "notes": [
-    "Review glossary now finds same-name rows by itself: when two characters have exactly the same letters and only spaces, hyphens or capitals differ (\"He Lianrongjiu\" / \"Helian Rongjiu\", \"Murongliang\" / \"Murong Liang\", \"Lizheng\" / \"Li Zheng\"), the less used spelling is suggested as \"Add as alias\" of the main one (your own entry first, then the one seen most, then the properly spaced one). This also works on the review you already have: open the Glossary tab after updating, no new review run is needed. A running review decides these rows without asking the model.",
-    "Title forms whose notes say they are another name of a character (\"alias of Helian Rongjiu\"), such as \"Ninth Brother\", \"Ninth Young Master\" or \"Ama\", are no longer suggested for removal: they are shown under \"Add as alias\" of that character.",
-    "\"Add as alias\" is now checked by the program: when the saved genders do not match (a male entry into a female character, like \"Murong Ling\" into \"Murong Lingran\"), or another row with the same letters is a different person or goes to another character (\"Jiuge\" while \"Jiu Ge\" is Helian Rongjiu's), the suggestion moves to the unticked \"Merge suggestions\" instead.",
-    "New \"Audit aliases\" button on the Glossary tab: a quick check of every character's aliases against the book, without the model. It lists aliases that the book names together with their character as two people (\"X looked at Y\", \"X and Y\") in two or more sentences, or whose own he/she count clearly shows the other gender, with an excerpt. \"Split out\" (one row or all ticked) moves such an alias back to its own character row; a backup is saved first.",
-    "New \"Restore backup\" button on the Glossary tab: pick one of the saved glossary backups (one is made before every Apply, Merge into, Split out and Restore) and put it back in one click. The glossary as it is now is backed up first, so a restore can be undone too."
+    "Audit aliases no longer mistakes an alias spoken in dialogue for another person: when the narration names the character and the dialogue right beside it addresses the same person by the alias (Murong Lingran looked at Helian Rongjiu, \"Ninth Young Master, you said...\"), that sentence is not counted as the two being named together. Only sentences where both names are in the narration count.",
+    "Audit aliases now counts only whole names: a short alias is no longer matched inside a longer name (\"Murong\" in \"Murong Qing\", \"Mu\" in \"Mu Shi\", \"Xiu Mu\" or \"the Mu family\", \"Ling Ran\" in \"Murong Ling Ran\", \"Chunling Township\" in \"Chunling Township Lord\").",
+    "The gender check of Audit aliases uses the same whole-name matching, counts only mentions in the narration, and needs at least 4 clear signs of the other gender, so a few translation slips no longer call an alias the other gender (\"Ling Ran\" and \"Chunling Township\" were called male).",
+    "Split out now gives the new row the alias's own \"seen\" count and first chapter: from its earlier row in a saved glossary backup when there is one, otherwise counted in the book's chapters. Before, it got seen 1 and the main character's first chapter.",
+    "Review glossary: \"Add as alias\" is no longer blocked when a same-letter spelling of the row folds into that same row (\"Azhe\" into \"A Zhe\", \"Wushi\" into \"Wu Shi\", \"A Qing\" into \"Aqing\"), so \"A Zhe\" -> \"Murong Zhe\", \"Wu Shi\" -> \"Wu Chunhong\" and \"Aqing\" -> \"Murong Qing\" are suggested as aliases again."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",

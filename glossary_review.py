@@ -1303,7 +1303,10 @@ def _res_target(r, c, by, idx):
 
 def _twin_clash(c, x, members, out, by, idx):
     """Why c cannot be an alias of x because an entry with the same letters as c is (or goes to) another character,
-    or "". Entries in c's own same-letter group are the same name, so a fold inside the group is never a clash."""
+    or "". Entries in c's own same-letter group are the same name, so a fold inside the group is never a clash.
+    1.4.5: a twin that folds into c itself ("Azhe" -> "A Zhe", "Wushi" -> "Wu Shi", "A Qing" -> "Aqing") is the same
+    name too; before, it counted as a clash and blocked "A Zhe" -> "Murong Zhe", "Wu Shi" -> "Wu Chunhong" and
+    "Aqing" -> "Murong Qing"."""
     group = members.get(id(c)) or []
     if any(t is x for t in group):
         return ""
@@ -1312,6 +1315,8 @@ def _twin_clash(c, x, members, out, by, idx):
             continue
         tt = _res_target(out.get(P._key(t.get("name"))), t, by, idx)
         if tt is x:
+            continue
+        if tt is c:                   # 1.4.5: the twin folds into c itself ("Azhe" -> "A Zhe"), so it is the same name
             continue
         if tt is t:
             return "%s has the same letters and is a separate character" % t.get("name")
@@ -1449,6 +1454,113 @@ _AUDIT_QUOTE = re.compile("[\"\u201c\u201d]")
 _AUDIT = {"running": False}
 
 
+# 1.4.5: Audit aliases fixes (mum's 1.4.4 log B_GGI_20261217-211140: 14 aliases flagged, all 14 real aliases).
+#  1. "named together": a sentence where the character is named in the narration and the alias is spoken in the dialogue
+#     right beside it (Murong Lingran looked at Helian Rongjiu, "Ninth Young Master, you said..."; slapped Murong Xue,
+#     "Axue, ...") was counted as two people, because the quote mark between them counted as speech. Now both mentions
+#     must be in the narration outside the quotes; a mention inside quoted dialogue (often direct address) never counts.
+#  2. The matcher only checked that the next character is not a letter, so a short alias matched inside a longer name:
+#     "Murong" in "Murong Qing" / "Murong Zhe", "Mu" in "Mu Shi" / "Xiu Mu" / "the Mu family", "Ling Ran" in "Murong
+#     Ling Ran". A match now has to be the whole name: not right after or before another capitalised name word, and not
+#     overlapping a longer known glossary name.
+#  3. The gender check used the same loose matches, so "Ling Ran" (inside "Murong Ling Ran", with a stray MT "him") and
+#     "Chunling Township" (inside "Chunling Township Lord") were called male. It now counts only whole-name mentions
+#     in the narration, and needs a clearer margin before it calls an alias the other gender.
+_AUDIT_GROUP = frozenset("family clan mansion household house manor residence estate tribe sect dynasty palace compound "
+                         "village line".split())
+_AUDIT_NAMEWORD = re.compile(r"[A-Z][A-Za-z'\u2019\-]*")
+_AUDIT_NOT_NAME = set(_FUNC) | {"chapter", "god", "heaven", "earth", "miss", "mr", "mrs", "ms"}
+AUDIT_GENDER_MIN = 4          # 1.4.5: at least this many signs of the other gender (was 3, via _clear_gender)
+
+
+def _audit_nameword(w):
+    """True when a neighbouring capitalised word looks like part of a name or title ("Qing", "Lord", "Xiu"), not an
+    ordinary English word ("Then", "Seeing", "The")."""
+    w = w.strip("'\u2019-").lower()
+    if not w or w in _AUDIT_NOT_NAME or w in _W.TITLE_WORDS and w not in ("lord", "master", "lady", "young"):
+        return False
+    return w not in _W.COMMON_EN
+
+
+def _audit_standalone(para, s, e, f, longer=None):
+    """True when para[s:e] (the form f) is a whole name there, not part of a longer capitalised name or title phrase.
+    longer: optional list of known longer glossary names (any spelling) to reject overlaps with."""
+    own = {w.lower() for w in re.findall(r"[A-Za-z'\u2019\-]+", f)}
+    # followed by a capitalised name word: "Murong Qing", "Chunling Township Lord"
+    m = re.match(r"[ \u00a0]+(\S+)", para[e:])
+    if m:
+        w = m.group(1).strip(",.!?;:\"'\u201c\u201d\u2018\u2019()")
+        # any capitalised word right after (also "Murong He", "Murong Broadband": names translated oddly)
+        if _AUDIT_NAMEWORD.fullmatch(w) and w.lower() not in own and w.lower() not in ("i",):
+            return False
+    # followed by a group word: "the Mu family", "Murong Clan"
+    m = re.match(r"[ \u00a0]+([A-Za-z]+)", para[e:])
+    if m and m.group(1).lower() in _AUDIT_GROUP and m.group(1).lower() not in own:
+        return False
+    # preceded by a capitalised name word: "Xiu Mu", "Murong Ling Ran"
+    m = re.search(r"(\S+)[ \u00a0]+$", para[:s])
+    if m:
+        w = m.group(1).strip(",.!?;:\"'\u201c\u201d\u2018\u2019()")
+        if _AUDIT_NAMEWORD.fullmatch(w) and w.lower() not in own and _audit_nameword(w):
+            return False
+    # inside a longer known glossary name
+    for k in longer or []:
+        if len(k) <= e - s or letters(k) == letters(f):
+            continue
+        a = max(0, s - len(k))
+        pos = para.find(k, a, e + len(k))
+        while pos != -1:
+            ke = pos + len(k)
+            if pos <= s and ke >= e and (pos < s or ke > e) and not (ke < len(para) and para[ke].isalpha()) \
+                    and not (pos > 0 and para[pos - 1].isalpha()):
+                return False
+            pos = para.find(k, pos + 1, e + len(k))
+    return True
+
+
+def _audit_known_names(gl):
+    """Every name, target and alias in the glossary (for the overlap check)."""
+    out = set()
+    for c in (gl or {}).get("characters", []) or []:
+        if isinstance(c, dict):
+            for x in _forms(c):
+                x = str(x).strip()
+                if len(x) >= 2:
+                    out.add(x)
+    return sorted(out, key=len, reverse=True)
+
+
+def _audit_longer_index(names):
+    idx = {}
+    for k in names:
+        m = _AUDIT_WORD.match(k)
+        if m:
+            idx.setdefault(m.group(0), []).append(k)
+    return idx
+
+
+def _audit_longer_for(para, s, idx):
+    """Known names that could cover position s: those starting with a word found shortly before s."""
+    out = []
+    for m in _AUDIT_WORD.finditer(para, max(0, s - 60), s + 1):
+        out += idx.get(m.group(0), [])
+    return out
+
+
+def _audit_in_quote(nq, para, s):
+    return nq[s] == " " and not para[s].isspace()
+
+
+def _audit_clear_gender(v):
+    """1.4.5: male / female only when the standalone narration count clearly shows it."""
+    m, f = int(v.get("male", 0) or 0), int(v.get("female", 0) or 0)
+    if m >= AUDIT_GENDER_MIN and m >= 4 * f:
+        return "male"
+    if f >= AUDIT_GENDER_MIN and f >= 4 * m:
+        return "female"
+    return None
+
+
 class _M(object):
     """A small stand-in for a regex match (for _vote)."""
     __slots__ = ("s", "e", "t")
@@ -1474,6 +1586,7 @@ def audit_aliases(slug):
     t0 = time.time()
     try:
         gl = P.load_glossary(slug)
+        longer_idx = _audit_longer_index(_audit_known_names(gl))      # 1.4.5
         chars = [c for c in gl.get("characters", []) if isinstance(c, dict) and str(c.get("name") or "").strip()
                  and isinstance(c.get("aliases"), list) and c.get("aliases")]
         forms = {}            # form as written -> [(character index, "main" | "alias")]
@@ -1514,7 +1627,10 @@ def audit_aliases(slug):
                     for f in cands:
                         e = m.start() + len(f)
                         if para.startswith(f, m.start()) and not (e < len(para) and para[e].isalpha()):
-                            hits.append((m.start(), e, f))
+                            # 1.4.5: only a whole-name mention counts (not "Murong" in "Murong Qing")
+                            if _audit_standalone(para, m.start(), e, f,
+                                                 _audit_longer_for(para, m.start(), longer_idx)):
+                                hits.append((m.start(), e, f))
                             last = e
                             break
                 if not hits:
@@ -1528,6 +1644,8 @@ def audit_aliases(slug):
                         continue
                     if nq is None:
                         nq = _mask_quotes(para)
+                    if _audit_in_quote(nq, para, s):
+                        continue          # 1.4.5: pronouns near a name inside dialogue belong to the speaker
                     own = set(re.findall(r"[A-Za-z]+", f))
                     g = _vote(para, nq, _M(s, e, para[s:e]), own)
                     if g:
@@ -1548,6 +1666,14 @@ def audit_aliases(slug):
                         if _AUDIT_BREAK.search(between) or _AUDIT_APPOS.match(between):
                             continue
                         if not (_AUDIT_ACT.search(between) or _AUDIT_QUOTE.search(between)):
+                            continue
+                        # 1.4.5: both mentions must be narration outside quotes (an alias spoken in dialogue next to the
+                        # character named in the narration is usually that character being addressed)
+                        if nq is None:
+                            nq = _mask_quotes(para)
+                        if _audit_in_quote(nq, para, si) or _audit_in_quote(nq, para, sj):
+                            continue
+                        if '"' in between or "“" in between or "”" in between:
                             continue
                         for ci, ri in forms[fi]:
                             for cj, rj in forms[fj]:
@@ -1584,7 +1710,7 @@ def audit_aliases(slug):
                 v = votes.get(a)
                 if not v:
                     continue
-                clear = _clear_gender(v)
+                clear = _audit_clear_gender(v)       # 1.4.5
                 if not clear or clear == g:
                     continue
                 it = items.setdefault((ci, P._key(a)), {"main": c.get("name"), "alias": a, "reasons": [], "excerpts": [],
@@ -1595,7 +1721,7 @@ def audit_aliases(slug):
                 it["excerpts"] += [{"ch": ch, "q": q} for ch, q in v["ex"][clear][:1]]
         for (ci, ak), it in items.items():
             v = votes.get(it["alias"]) or {}
-            it["detected_gender"] = _clear_gender(v) or "" if v else ""
+            it["detected_gender"] = _audit_clear_gender(v) or "" if v else ""
             it["m"], it["f"] = int(v.get("male", 0) or 0), int(v.get("female", 0) or 0)
             it["reason"] = "; ".join(it["reasons"])
             it["excerpts"] = it["excerpts"][:3]
@@ -1613,6 +1739,65 @@ def _drop_also_called(notes, alias):
         return (m.group(1) + ", ".join(keep)) if keep else ""
     t = re.sub(r"(also called )([^;.]*)", fix, str(notes or ""), flags=re.I)
     return re.sub(r"\s*;\s*(?=;|$)", "", t).strip(" ;")
+
+
+def _alias_saved_meta(slug, alias):
+    """1.4.5: seen / first_ch of the alias's own row as saved in a glossary backup, before it was merged into another
+    character (rows made by an earlier Split out are skipped). None when no backup has it."""
+    bdir = P.pdir(slug) / "glossary_backups"
+    if not bdir.is_dir():
+        return None
+    best = None
+    for f in sorted(bdir.glob("glossary-*.json")):
+        try:
+            g = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for c in g.get("characters", []) or []:
+            if not isinstance(c, dict) or P._key(c.get("name")) != P._key(alias):
+                continue
+            if "Split out of" in str(c.get("notes") or ""):
+                continue
+            try:
+                seen = int(c.get("seen") or 0)
+            except (TypeError, ValueError):
+                seen = 0
+            if seen > 0 and (best is None or seen > best["seen"]):
+                best = {"seen": seen, "first_ch": c.get("first_ch")}
+    return best
+
+
+def _alias_count_meta(slug, alias, gl):
+    """1.4.5: seen (whole-name mentions) and first chapter of an alias in the book's chapters, or None when the
+    chapters are not there."""
+    total = len((P.load_project(slug) or {}).get("chapters", []) or [])
+    if not total:
+        return None
+    idx = _audit_longer_index([k for k in _audit_known_names(gl) if k != alias])
+    rx = re.compile(r"(?<![A-Za-z'’])" + re.escape(alias))
+    seen, first, found = 0, None, False
+    for n in range(1, total + 1):
+        t = P.read_text(P.src_path(slug, n)) or P.read_text(P.pol_path(slug, n)) or ""
+        if t:
+            found = True
+        if not t or alias not in t:
+            continue
+        for m in rx.finditer(t):
+            e = m.start() + len(alias)
+            if e < len(t) and t[e].isalpha():
+                continue
+            para_a = t.rfind("\n", 0, m.start()) + 1
+            para_b = t.find("\n", e)
+            para = t[para_a:para_b if para_b != -1 else len(t)]
+            s = m.start() - para_a
+            if not _audit_standalone(para, s, s + len(alias), alias, _audit_longer_for(para, s, idx)):
+                continue
+            seen += 1
+            if first is None:
+                first = n
+    if not found:
+        return None
+    return {"seen": max(seen, 1), "first_ch": first}
 
 
 def split_aliases(slug, items):
@@ -1649,8 +1834,13 @@ def split_aliases(slug, items):
                 continue                      # a row with that name exists already: only the alias is removed
             g = g if g in ("male", "female") else "unknown"
             new = {"name": alias, "gender": g, "pronouns": P.GT_DEFAULT_PRONOUNS.get(g, ""), "auto": False,
-                   "notes": "Split out of %s's aliases by Audit aliases (a different person)." % c.get("name"), "seen": 1}
-            if c.get("first_ch"):
+                   "notes": "Split out of %s's aliases by Audit aliases (a different person)." % c.get("name")}
+            # 1.4.5: the alias's own seen / first chapter (before: seen 1 and the main character's first chapter)
+            meta = _alias_saved_meta(slug, alias) or _alias_count_meta(slug, alias, gl)
+            new["seen"] = meta["seen"] if meta else 1
+            if meta and meta.get("first_ch"):
+                new["first_ch"] = meta["first_ch"]
+            elif c.get("first_ch"):
                 new["first_ch"] = c["first_ch"]
             chars.append(new)
             by[P._key(alias)] = new

@@ -142,6 +142,9 @@ def _setup_logging(home):
         import logging
         logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        # 1.3.9: no log line for every page refresh, and no phonemizer "words count mismatch" warnings
+        logging.getLogger("werkzeug").setLevel(logging.WARNING)
+        logging.getLogger("phonemizer").setLevel(logging.ERROR)
     except Exception:
         pass
     _say("")
@@ -348,6 +351,7 @@ class _WinTray:
                     _open_page(self.url)
                 elif cmd == 2:
                     _say("Quit chosen from the tray icon.")
+                    stop_jobs_for_quit()
                     self.quit = True
                     user32.DestroyWindow(hwnd)
                 return 0
@@ -424,10 +428,32 @@ class _WinTray:
 _TRAY = {"tray": None, "stop": None}
 
 
+def stop_jobs_for_quit(wait=8.0):
+    """1.3.9: before the program ends, stop a running polish job and review so their state is saved, then put any
+    chapter still marked "working" back to "pending"."""
+    try:
+        import polisher as P
+        import glossary_review as GR
+        busy = bool(P.JOB.get("running") or GR.REVIEW.get("running"))
+        if P.JOB.get("running"):
+            P.stop_job()
+        if GR.REVIEW.get("running"):
+            GR.stop()
+        t0 = time.time()
+        while (P.JOB.get("running") or GR.REVIEW.get("running")) and time.time() - t0 < wait:
+            time.sleep(0.2)
+        if busy:
+            _say("Jobs stopped before quit.")
+        P.reset_working_chapters("quit")
+    except Exception:
+        _say("Could not stop jobs before quit:\n" + traceback.format_exc())
+
+
 def request_quit(reason=""):
     """1.3.7: quit Novel Polisher cleanly from inside the app (the update button), the same way as tray "Quit":
     the tray icon is removed, the server stops and the process ends. Safe to call from a web request thread."""
     _say("Quit requested%s." % ((": " + reason) if reason else ""))
+    stop_jobs_for_quit()
     tray = _TRAY.get("tray")
     if tray is not None and getattr(tray, "hwnd", None):
         try:
@@ -526,6 +552,10 @@ def main():
 
     for d in (P.PROJECTS_DIR, P.EXPORTS_DIR, P.UPLOADS_DIR):
         d.mkdir(parents=True, exist_ok=True)
+    try:
+        P.reset_working_chapters("startup")      # 1.3.9
+    except Exception:
+        _say("Could not reset chapters left 'working':\n" + traceback.format_exc())
 
     from werkzeug.serving import make_server
     try:
@@ -581,6 +611,8 @@ def main():
         except KeyboardInterrupt:
             pass
         stop_server()
+    else:
+        stop_jobs_for_quit()
     _say("Novel Polisher stopped %s." % time.strftime("%Y-%m-%d %H:%M:%S"))
     return 0
 

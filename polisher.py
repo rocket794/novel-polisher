@@ -931,12 +931,48 @@ def start_job(slug, start_ch=None, end_ch=None, force=False):
                     "total_in_run": len(todo), "errors_in_run": 0, "avg_sec_per_ch": None, "eta_sec": None, "last_error": "",
                     "message": "starting", "started": time.strftime("%Y-%m-%d %H:%M:%S"), "finished": None, "range": [a, b],
                     "force": bool(force)})
+        log_event("polish start %s: %d chapters" % (slug, len(todo)))
         _THREAD = threading.Thread(target=_worker, args=(slug, todo), name="polisher-worker", daemon=True)
         _THREAD.start()
         return job_status(slug)
 
 
+def log_event(msg):
+    """1.3.9: real events go to polisher.log (the per-request web log is turned off)."""
+    try:
+        print("[polisher] %s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    except Exception:
+        pass
+
+
+def reset_working_chapters(reason=""):
+    """1.3.9: a chapter left "working" (the app was quit while it was being polished) goes back to "pending"."""
+    n = 0
+    try:
+        dirs = sorted(d for d in PROJECTS_DIR.iterdir() if (d / "project.json").exists())
+    except OSError:
+        return 0
+    for d in dirs:
+        with _LOCK:
+            try:
+                p = read_json(d / "project.json")
+            except Exception:
+                continue
+            changed = False
+            for c in (p or {}).get("chapters", []) or []:
+                if isinstance(c, dict) and c.get("status") == "working":
+                    c["status"] = "pending"
+                    changed = True
+                    n += 1
+            if changed:
+                write_json(d / "project.json", p)
+    if n:
+        log_event("%d chapter(s) left 'working' set back to 'pending'%s" % (n, (" (%s)" % reason) if reason else ""))
+    return n
+
+
 def stop_job():
+    log_event("polish stop requested")
     _STOP.set()
     with _LOCK:
         if JOB.get("running"):
@@ -1022,6 +1058,7 @@ def _worker(slug, todo):
                 times.append(dt)
             except Exception as e:
                 set_chapter(slug, num, status="error", error=str(e)[:300])
+                log_event("chapter %d of %s failed: %s" % (num, slug, str(e)[:300]))
                 with _LOCK:
                     JOB["errors_in_run"] = JOB.get("errors_in_run", 0) + 1
                     JOB["last_error"] = "chapter %d: %s" % (num, str(e)[:300])
@@ -1035,8 +1072,11 @@ def _worker(slug, todo):
                 JOB["avg_sec_per_ch"] = round(avg, 1) if avg else None
                 JOB["eta_sec"] = int(avg * (len(todo) - idx - 1)) if avg else None
         _set(state="stopped" if _STOP.is_set() else "done", message="stopped" if _STOP.is_set() else "finished")
+        log_event("polish %s (%s): %d chapters this run, %d errors" % ("stopped" if _STOP.is_set() else "finished", slug,
+                                                                       len(times), JOB.get("errors_in_run", 0)))
     except Exception as e:
         _set(state="error", last_error=str(e)[:300], message="job failed")
+        log_event("polish job failed (%s): %s" % (slug, str(e)[:300]))
     finally:
         try:
             with _LOCK:

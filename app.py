@@ -243,7 +243,7 @@ def api_review_start(slug):
     _proj_or_404(slug)
     d = request.get_json(silent=True) or {}
     try:
-        return jsonify(dict(GR.start(slug, d.get("model")), ok=True))
+        return jsonify(dict(GR.start(slug, d.get("model"), retry_skipped=bool(d.get("retry_skipped"))), ok=True))
     except (RuntimeError, ValueError) as e:
         return err(e, 409)
 
@@ -335,6 +335,7 @@ def api_update_install():
         P.stop_job()
     if GR.REVIEW.get("running"):
         GR.stop()
+    P.log_event("update button: starting the updater")
     try:
         kind = UC.launch_updater()
     except (RuntimeError, OSError) as e:

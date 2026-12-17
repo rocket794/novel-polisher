@@ -204,7 +204,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
 <div id="banner"></div>
 <div id="lanPanel" class="card" style="display:none;margin:10px 14px">
   <h3 style="margin-top:0">Logs on the home network <button id="lanClose" style="float:right">Close</button></h3>
-  <p class="muted">Sends this PC's Novel Polisher logs, settings (passwords and keys removed) and version info straight to another PC in your home. No book text is sent, and nothing goes over the internet.</p>
+  <p class="muted">Sends this PC's Novel Polisher logs, settings (passwords and keys removed), version info, glossary, review results and chapter status straight to another PC in your home. No book text is sent, and nothing goes over the internet.</p>
   <div class="row"><label>Pairing code (the same on both PCs) <input id="lanCode" maxlength="16" style="width:9em;text-transform:uppercase" autocomplete="off"></label> <button id="lanSaveCode">Save code</button> <button id="lanNewCode" title="Make a new random code (then type it on the other PC too)">New code</button></div>
   <h4 style="margin:12px 0 4px">Send logs from this PC</h4>
   <div class="row"><button id="lanSearch">Search network</button> <select id="lanFound"><option value="">(click Search network)</option></select>
@@ -265,8 +265,9 @@ html.tv #dispCtl label { color:#f5f5f5; }
       <button id="grRefresh" title="Look again which models Ollama has">Refresh</button>
       <button id="grStartOllama" style="display:none">Start Ollama</button>
       <button id="grStart" class="primary">Start review</button>
-      <button id="grStop">Stop</button>
-      <button id="grReset" title="Forget all review results and start from the first entry next time">Start over</button>
+      <button id="grStop" title="Stops now: the entry being checked is cancelled">Stop</button>
+      <button id="grReset" title="Forget all review results and start from the first entry next time (a backup is kept)">Start over</button>
+      <button id="grRetrySkipped" style="display:none" title="Review the skipped entries again">Retry skipped</button>
     </div>
     <div id="grOllama" style="margin:6px 0"></div>
     <div id="grPull" style="display:none;margin:6px 0">
@@ -277,6 +278,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
     </div>
     <div id="grHint" class="muted"></div>
     <div id="grProg" class="muted" style="margin:6px 0"></div>
+    <div id="grSkipped"></div>
     <div id="grProps"></div>
   </div>
 </div>
@@ -828,6 +830,14 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     if (j.skipped_total) t += " " + j.skipped_total + " skipped (the model refused or gave an unreadable answer; those entries are unchanged).";
     if (j.last_error && j.slug === slug()) t += " Last error: " + j.last_error;
     $("grProg").textContent = t;
+    var sk = j.skipped_list || [];
+    $("grRetrySkipped").style.display = (sk.length && !run) ? "" : "none";
+    var skSig = sk.map(function (x) { return x.key + x.reason; }).join("|");
+    if (skSig !== GR.skSig) {
+      GR.skSig = skSig;
+      $("grSkipped").innerHTML = sk.length ? "<details style='margin-top:6px'><summary>Skipped entries (" + sk.length + "): the model gave no usable answer, the entry timed out or failed. They are unchanged. \"Retry skipped\" reviews them again.</summary><ul style='margin:4px 0'>" +
+        sk.map(function (x) { return "<li>" + esc(x.name) + " (ch. " + esc(x.first_ch || "?") + "): <span class='muted'>" + esc(x.reason) + "</span></li>"; }).join("") + "</ul></details>" : "";
+    }
     var props = j.proposals || [];
     var sig = props.map(function (p) { return p.key + p.action + p.new_name + p.gender; }).join("|") + "#" + (j.gender_dropped_total || 0);
     if (sig === GR.sig) return;
@@ -890,10 +900,13 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   };
   $("grPullCancel").onclick = function () { api("POST", mbase() + "/pull/cancel", {}).then(function () { setTimeout(loadModelsGR, 800); }).catch(function (e) { banner(e.message); }); };
   $("grPullRetry").onclick = function () { api("POST", mbase() + "/pull", { model: (GM.st && GM.st.default_model) || "qwen3:8b" }).then(function () { loadModelsGR(); }).catch(function (e) { banner(e.message); }); };
-  $("grStop").onclick = function () { api("POST", base() + "/stop", {}).then(refreshGR).catch(function (e) { banner(e.message); }); };
+  $("grStop").onclick = function () { api("POST", base() + "/stop", {}).then(function (j) { render(j); refreshGR(); banner("Stopping: the current entry is cancelled now. Start goes on where it stopped.", "info"); }).catch(function (e) { banner(e.message); }); };
+  $("grRetrySkipped").onclick = function () {
+    api("POST", base() + "/start", { model: $("grModel").value, retry_skipped: true }).then(function (j) { GR.sig = null; render(j); refreshGR(); }).catch(function (e) { banner(e.message); });
+  };
   $("grReset").onclick = function () {
-    if (!confirm("Forget all review results for this book? Suggestions you did not apply are lost; the glossary itself is not changed.")) return;
-    api("POST", base() + "/reset", {}).then(function (j) { GR.sig = null; render(j); }).catch(function (e) { banner(e.message); });
+    if (!confirm("Forget all review results for this book? Suggestions you did not apply are lost; the glossary itself is not changed. A backup of the review results is kept, but reviewing everything again can take hours.")) return;
+    api("POST", base() + "/reset", {}).then(function (j) { GR.sig = null; render(j); if (j.backup) banner("Review results cleared. Backup: " + j.backup, "info"); }).catch(function (e) { banner(e.message); });
   };
   [].forEach.call(document.querySelectorAll(".tab"), function (t) {
     if (t.dataset.tab !== "glossary-page") return;

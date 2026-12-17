@@ -418,7 +418,8 @@ def _info():
 
 
 def build_zip():
-    """The zip that is sent: logs, settings without secrets, version info. No book text."""
+    """The zip that is sent: logs, settings without secrets, version info, glossary and review results, chapter
+    status and error texts. No book text."""
     home = Path(P.APP_DIR)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -456,16 +457,33 @@ def build_zip():
                 for c in chs:
                     k = str(c.get("status") if isinstance(c, dict) else "?")
                     st[k] = st.get(k, 0) + 1
-                books.append({"folder": d.name, "chapters": len(chs), "chapter_status": st,
+                # 1.3.9: each chapter's number, status and error text (no titles or text), plus review and glossary
+                per = []
+                for ch in chs:
+                    if not isinstance(ch, dict):
+                        continue
+                    e = {"num": ch.get("num"), "status": ch.get("status")}
+                    for k in ("error", "sec", "polished_at"):
+                        if ch.get(k) not in (None, ""):
+                            e[k] = ch.get(k)
+                    per.append(e)
+                books.append({"folder": d.name, "chapters": len(chs), "chapter_status": st, "chapter_list": per,
                               "settings": _redact(p.get("settings") or {})})
+                for name in ("glossary_review.json", "glossary.json"):
+                    f = d / name
+                    if f.exists() and f.stat().st_size < 20 * 1024 * 1024:
+                        try:
+                            z.writestr("projects/%s/%s" % (d.name, name), f.read_bytes())
+                        except Exception as ex:
+                            z.writestr("projects/%s/%s.error.txt" % (d.name, name), str(ex))
         except Exception as e:
             books.append({"error": str(e)})
         z.writestr("settings/books.json", json.dumps(books, indent=2))
         info = _info()
         info["logs_included"] = names
         z.writestr("info.json", json.dumps(_redact(info), indent=2, default=str))
-        z.writestr("README.txt", "Novel Polisher logs from %s, %s. Logs, settings (secrets removed) and version info; "
-                                 "no book text.\n" % (pc_name(), time.strftime("%Y-%m-%d %H:%M")))
+        z.writestr("README.txt", "Novel Polisher logs from %s, %s. Logs, settings (secrets removed), version info, "
+                                 "glossary, review results and chapter status; no book text.\n" % (pc_name(), time.strftime("%Y-%m-%d %H:%M")))
     return buf.getvalue()
 
 

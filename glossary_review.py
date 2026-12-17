@@ -15,8 +15,36 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 import time
+import urllib.error
 
 import polisher as P
+
+# 1.3.9: the review has its own limits, separate from the polish job's timeout_sec (900 s). On mum's PC one entry
+# ("Helian Rongjiu") ran until that 900 s timeout, and Stop had to wait for the running call.
+REVIEW_TIMEOUT = 240          # seconds for one entry (whole answer)
+REVIEW_NUM_PREDICT = 3000     # max tokens (thinking + answer) per entry, so a runaway think cannot run to the timeout
+
+
+def _log(msg):
+    try:
+        print("[review] %s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    except Exception:
+        pass
+
+
+class ReviewCancelled(Exception):
+    pass
+
+
+class ReviewTimeout(Exception):
+    pass
+
+
+class OllamaDown(Exception):
+    pass
+
+
+_REQ = {"resp": None, "cancelled": False}
 
 REVIEW_DEFAULTS = {
     "system": (
@@ -388,7 +416,83 @@ def _normalize(obj, c):
             "pronouns": pron if act in ("rename", "fix_gender") else "", "reason": str(obj.get("reason") or "").strip()[:240]}
 
 
+def review_chat(settings, system, user, model, think, num_predict=REVIEW_NUM_PREDICT):
+    """One review call, streamed, so Stop can close it and the total time is limited to REVIEW_TIMEOUT."""
+    url = (settings.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
+    options = {"temperature": 0.2, "num_ctx": int(settings.get("num_ctx", 16384))}
+    if num_predict:
+        options["num_predict"] = int(num_predict)
+    body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "stream": True, "format": "json", "options": options}
+    if settings.get("keep_alive"):
+        body["keep_alive"] = settings["keep_alive"]
+    if think is not None:
+        body["think"] = think
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    content, done_reason = "", ""
+    try:
+        r = urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("Ollama answered HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace")))
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (TimeoutError, __import__("socket").timeout)):
+            raise ReviewTimeout("timed out after %d s" % REVIEW_TIMEOUT)
+        raise OllamaDown("cannot reach Ollama (%s)" % e.reason)
+    _REQ["resp"] = r
+    try:
+        for raw in r:
+            if _STOP.is_set() or _REQ["cancelled"]:
+                raise ReviewCancelled()
+            if time.time() - t0 > REVIEW_TIMEOUT:
+                raise ReviewTimeout("timed out after %d s" % REVIEW_TIMEOUT)
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if msg.get("error"):
+                raise RuntimeError("Ollama error: %s" % msg["error"])
+            content += ((msg.get("message") or {}).get("content") or "")
+            if msg.get("done"):
+                done_reason = msg.get("done_reason") or ""
+    except ReviewCancelled:
+        raise
+    except ReviewTimeout:
+        raise
+    except Exception as e:
+        if _STOP.is_set() or _REQ["cancelled"]:
+            raise ReviewCancelled()
+        if isinstance(e, (TimeoutError, __import__("socket").timeout)) or "timed out" in str(e):
+            raise ReviewTimeout("timed out after %d s" % REVIEW_TIMEOUT)
+        raise
+    finally:
+        _REQ["resp"] = None
+        try:
+            r.close()
+        except Exception:
+            pass
+    import re
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I)
+    return content.strip(), done_reason
+
+
+def code_decision(c):
+    """1.3.9: obvious non-names are decided by code, without a model call: the same check that keeps labels and titles
+    out of the auto glossary (polisher.auto_name_problem). Only a "remove" proposal, which the user still ticks."""
+    why = P.auto_name_problem(c.get("name") or "")
+    if not why:
+        return None
+    return {"action": "remove", "new_name": "", "gender": "", "pronouns": "", "by_code": True,
+            "reason": "Not a name (%s). Decided by the program, without the model." % why}
+
+
 def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=None):
+    code = code_decision(c)
+    if code:
+        return code
     ev = gender_evidence(slug, c, names_rx)
     snips = [snippet(slug, c.get("first_ch"), c.get("name") or "", width=700)]
     for ch, ex in ev.get("snips", [])[:2]:
@@ -401,7 +505,10 @@ def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=No
                                            "snippet": "\n...\n".join(snips)})
     err = ""
     for attempt in range(2):
-        content, _ = P.ollama_chat(settings, _text(prompts, "system"), user, fmt="json", temperature=0.2, think=think, model=model)
+        content, done_reason = review_chat(settings, _text(prompts, "system"), user, model, think,
+                                           num_predict=None if attempt else REVIEW_NUM_PREDICT)
+        if done_reason == "length" and not attempt:
+            continue          # cut off by the token cap: try once more without the cap
         res = _normalize(P._parse_json_obj(content), c)
         if res:
             return gate_gender(res, c, ev)
@@ -440,12 +547,19 @@ def status(slug):
         props.sort(key=lambda p: (int(p.get("first_ch") or 0), p.get("name", "").lower()))
         dropped = sum(1 for k, r in st.get("reviewed", {}).items() if r.get("dropped_gender") and by.get(k) is not None
                       and r.get("snapshot") == _snap(by[k]))
-        out.update({"proposals": props, "gender_dropped_total": dropped, "auto_total": len(autos), "reviewed_total": reviewed_now,
+        skips = []
+        for k, r in st.get("reviewed", {}).items():
+            c = by.get(k)
+            if c and c.get("auto") and r.get("action") == "skipped" and r.get("snapshot") == _snap(c):
+                skips.append({"key": k, "name": r.get("name") or c.get("name", ""), "reason": r.get("reason", ""),
+                              "first_ch": c.get("first_ch")})
+        skips.sort(key=lambda x: (int(x.get("first_ch") or 0), x["name"].lower()))
+        out.update({"proposals": props, "gender_dropped_total": dropped, "skipped_list": skips, "auto_total": len(autos), "reviewed_total": reviewed_now,
                     "skipped_total": skipped_now, "saved_model": st.get("model", ""), "updated": st.get("updated")})
     return out
 
 
-def start(slug, model=None):
+def start(slug, model=None, retry_skipped=False):
     global _THREAD
     with P._LOCK:
         if REVIEW.get("running"):
@@ -460,30 +574,58 @@ def start(slug, model=None):
         if not model:
             raise ValueError("choose a model first")
         _STOP.clear()
+        _REQ["cancelled"] = False
+        if retry_skipped:
+            st = load_state(slug)
+            n = 0
+            for k in [k for k, r in st["reviewed"].items() if r.get("action") == "skipped"]:
+                del st["reviewed"][k]
+                n += 1
+            P.write_json(state_path(slug), st)
+            _log("retry %d skipped entries (%s)" % (n, slug))
         REVIEW.update({"running": True, "slug": slug, "state": "running", "model": model, "think": None, "done": 0,
                        "total": 0, "current": "", "message": "starting", "last_error": "",
                        "started": time.strftime("%Y-%m-%d %H:%M:%S"), "finished": None, "eta_sec": None})
         _THREAD = threading.Thread(target=_worker, args=(slug, model), name="glossary-review", daemon=True)
         _THREAD.start()
+        _log("start %s with %s" % (slug, model))
     return status(slug)
 
 
 def stop():
+    """1.3.9: Stop cancels the running Ollama call (closes the streamed response) instead of waiting for it."""
     _STOP.set()
+    _REQ["cancelled"] = True
+    r = _REQ.get("resp")
+    if r is not None:
+        try:
+            r.close()
+        except Exception:
+            pass
     if REVIEW.get("running"):
-        REVIEW["message"] = "stopping after the current entry"
+        REVIEW["message"] = "stopping (the current entry is cancelled)"
+        _log("stop requested (%s)" % REVIEW.get("slug"))
     return dict(REVIEW)
 
 
 def reset(slug):
+    """Forget the review results. 1.3.9: the review file is backed up first (glossary_review_backups/)."""
     with P._LOCK:
         if REVIEW.get("running") and REVIEW.get("slug") == slug:
             raise RuntimeError("stop the review first")
-        try:
-            state_path(slug).unlink()
-        except FileNotFoundError:
-            pass
-    return status(slug)
+        src = state_path(slug)
+        backup = ""
+        if src.exists():
+            bdir = P.pdir(slug) / "glossary_review_backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            dst = bdir / ("glossary_review-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+            shutil.copy2(src, dst)
+            backup = "glossary_review_backups/" + dst.name
+            src.unlink()
+        _log("start over (%s); backup: %s" % (slug, backup or "none"))
+    out = status(slug)
+    out["backup"] = backup
+    return out
 
 
 def _worker(slug, model):
@@ -514,17 +656,35 @@ def _worker(slug, model):
             if _STOP.is_set():
                 break
             REVIEW["current"] = c.get("name", "")
+            if think == "high":
+                think_use = "medium"      # 1.3.9: gpt-oss thinks less per entry; the answer is a short JSON object
+            else:
+                think_use = think
+            t_entry = time.time()
             try:
-                res = review_one(settings, prompts, model, think, book_title, slug, c)
+                res = review_one(settings, prompts, model, think_use, book_title, slug, c)
                 fails = 0
-            except Exception as e:
+            except ReviewCancelled:
+                break
+            except OllamaDown as e:
+                if _STOP.is_set():
+                    break
                 fails += 1
                 REVIEW["last_error"] = "%s: %s" % (c.get("name", ""), e)
+                _log("error %s: %s" % (c.get("name", ""), e))
                 if fails >= 3:
                     raise RuntimeError("3 entries in a row failed; is Ollama running? last error: %s" % e)
                 continue
+            except Exception as e:
+                if _STOP.is_set():
+                    break
+                # 1.3.9: a timed-out or failed entry is saved as "skipped" with the reason (listed, not retried silently)
+                why = str(e) if isinstance(e, ReviewTimeout) else "failed: %s" % str(e)[:200]
+                REVIEW["last_error"] = "%s: %s" % (c.get("name", ""), why)
+                _log("%s %s: %s (saved as skipped)" % ("timeout" if isinstance(e, ReviewTimeout) else "error", c.get("name", ""), why))
+                res = {"action": "skipped", "new_name": "", "gender": "", "pronouns": "", "reason": why}
             res.update({"name": c.get("name", ""), "snapshot": _snap(c), "model": model,
-                        "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                        "at": time.strftime("%Y-%m-%d %H:%M:%S"), "sec": round(time.time() - t_entry, 1)})
             k = P._key(c.get("name"))
             st["reviewed"][k] = res
             if k in st["applied"]:
@@ -539,8 +699,10 @@ def _worker(slug, model):
                 since_save = 0
         REVIEW.update({"state": "stopped" if _STOP.is_set() else "finished",
                        "message": ("stopped; Start resumes from here" if _STOP.is_set() else "done")})
+        _log("%s %s: %d entries this run" % (REVIEW["state"], slug, done))
     except Exception as e:
         REVIEW.update({"state": "error", "last_error": str(e), "message": "stopped by an error; Start resumes from here"})
+        _log("stopped by an error (%s): %s" % (slug, e))
     finally:
         st["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
         try:

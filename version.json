@@ -1,33 +1,32 @@
 {
-  "version": "1.4.3",
-  "tag": "v1.4.3",
+  "version": "1.4.4",
+  "tag": "v1.4.4",
   "released": "2026-12-17",
   "notes": [
-    "Review glossary is faster again. In 1.4.2 the program kept only a few names itself, because any name that was part of another name (\"Murong\" in \"Murong Lingran\") or one letter away from another (\"Mrs. Wei\" / \"Mrs. Wen\") counted as a possible misspelling, and ordinary words in the notes such as \"family\" or \"village\" also sent a name to the model. Now only real spelling twins count (the same letters with different spacing, or a one-letter typo in a long name), and only notes that say the entry is another name, a duplicate or not a character send it to the model.",
-    "The quick first answer is told to keep a name unless it is clearly wrong, and when it suggests a gender change that the program's pronoun count does not support, the program keeps the entry right away instead of asking again with thinking.",
-    "The time left is now worked out from the last 30 entries, so a few quick entries at the start no longer show a much too short time.",
-    "Aliases: on the Glossary tab every character now shows its other names (nicknames, short names, title forms) under the name, and you can add or remove them. The new ⇒ button on a character row merges that row into another character: its name becomes an alias, the counts are added up and the row is removed. A backup of the glossary is saved first. The polisher keeps every alias exactly as the book writes it.",
-    "When the glossary is built while polishing, the model now puts a nickname or title form of a known character in that character's aliases instead of making a new character, so the list stays much shorter. Relatives and \"Mr. X\" / \"Mrs. X\" are never joined.",
-    "Review glossary has a new group \"Add as alias\": entries whose notes or the model say they are another name of a character that is already in the glossary. Ticking one moves the name into that character's aliases without changing the book's wording. Uncertain cases stay in \"Merge suggestions\" and are never ticked by Tick all, and the 1.4.1 checks for relatives and spelling fixes still apply."
+    "Review glossary now finds same-name rows by itself: when two characters have exactly the same letters and only spaces, hyphens or capitals differ (\"He Lianrongjiu\" / \"Helian Rongjiu\", \"Murongliang\" / \"Murong Liang\", \"Lizheng\" / \"Li Zheng\"), the less used spelling is suggested as \"Add as alias\" of the main one (your own entry first, then the one seen most, then the properly spaced one). This also works on the review you already have: open the Glossary tab after updating, no new review run is needed. A running review decides these rows without asking the model.",
+    "Title forms whose notes say they are another name of a character (\"alias of Helian Rongjiu\"), such as \"Ninth Brother\", \"Ninth Young Master\" or \"Ama\", are no longer suggested for removal: they are shown under \"Add as alias\" of that character.",
+    "\"Add as alias\" is now checked by the program: when the saved genders do not match (a male entry into a female character, like \"Murong Ling\" into \"Murong Lingran\"), or another row with the same letters is a different person or goes to another character (\"Jiuge\" while \"Jiu Ge\" is Helian Rongjiu's), the suggestion moves to the unticked \"Merge suggestions\" instead.",
+    "New \"Audit aliases\" button on the Glossary tab: a quick check of every character's aliases against the book, without the model. It lists aliases that the book names together with their character as two people (\"X looked at Y\", \"X and Y\") in two or more sentences, or whose own he/she count clearly shows the other gender, with an excerpt. \"Split out\" (one row or all ticked) moves such an alias back to its own character row; a backup is saved first.",
+    "New \"Restore backup\" button on the Glossary tab: pick one of the saved glossary backups (one is made before every Apply, Merge into, Split out and Restore) and put it back in one click. The glossary as it is now is backed up first, so a restore can be undone too."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72806185,
-        "sha256": "24af0f883881cace379a5cef83e08671342a7a3e3e9f735003c93d584e06f321"
+        "size": 72783334,
+        "sha256": "c85fe842d73dfdd5969267ec572295de0bb178286d082cd7d576573f75aa347a"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32350843,
-        "sha256": "6b4b7e5eb02ca053a161d5e182fafa9fb41f4f1a732ad184d8f174bf64d8424e"
+        "size": 32327627,
+        "sha256": "eb68fb5230890cfe3b58b58fe7c0a88c11bc30eaa9c92795fdd4bd3475d4fb3b"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10811051,
-      "sha256": "35fd56782418f37ed4c959a61b60c234161e88e73b1d9dea1439aa6fd9fe0761"
+      "size": 10812008,
+      "sha256": "c791887dc58e6f07a2b0bff30766e9b185ba7f500f94f756e4d18f0803bed5d1"
     }
   }
 }

@@ -892,6 +892,70 @@ def clear_glossary(slug):
         return save_glossary(slug, empty_glossary())
 
 
+# ---------------------------------------------------------------- 1.4.4: Restore backup (Glossary tab)
+# Root cause of "if we click Apply on bad edits, do they stick?": every Apply, Merge into, Split out and Restore saved a
+# backup to glossary_backups/, but there was no way back except copying files by hand. The Glossary tab now lists the
+# backups and restores one in a click; the glossary as it is now is backed up first, so a restore can be undone too.
+GLOSSARY_BACKUPS_LISTED = 200
+
+
+def _backup_dir(slug):
+    return pdir(slug) / "glossary_backups"
+
+
+def list_glossary_backups(slug):
+    """The backups in glossary_backups/, newest first: name, date (local time), size and number of characters/terms."""
+    bdir = _backup_dir(slug)
+    out = []
+    with _LOCK:
+        if not bdir.exists():
+            return out
+        files = [f for f in bdir.iterdir() if f.is_file() and f.suffix.lower() == ".json"]
+        files.sort(key=lambda f: (f.stat().st_mtime, f.name), reverse=True)
+        for f in files[:GLOSSARY_BACKUPS_LISTED]:
+            st = f.stat()
+            n_chars, n_terms, ok = 0, 0, True
+            try:
+                d = json.loads(read_text(f, "{}") or "{}")
+                n_chars = len([c for c in (d.get("characters") or []) if isinstance(c, dict)])
+                n_terms = len([t for t in (d.get("terms") or []) if isinstance(t, dict)])
+            except (ValueError, AttributeError, OSError):
+                ok = False
+            out.append({"name": f.name, "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                        "size": st.st_size, "characters": n_chars, "terms": n_terms, "ok": ok,
+                        "before_restore": f.name.startswith("glossary-before-restore-")})
+    return out
+
+
+def restore_glossary_backup(slug, name):
+    """Copy glossary_backups/<name> over glossary.json. The current glossary.json is backed up first
+    (glossary-before-restore-<time>.json). Returns {"restored", "safety_backup", "characters", "terms"}."""
+    name = str(name or "").strip()
+    if not re.fullmatch(r"[\w.\-]+\.json", name) or name.startswith("."):
+        raise ValueError("choose a backup from the list")
+    bdir = _backup_dir(slug)
+    src = bdir / name
+    with _LOCK:
+        if JOB.get("running") and JOB.get("slug") == slug:
+            raise RuntimeError("a polish job is running on this book; stop it before restoring a backup")
+        if not src.is_file():
+            raise ValueError("backup not found: %s" % name)
+        text = read_text(src, "")
+        try:
+            d = json.loads(text or "")
+        except ValueError:
+            raise ValueError("the backup %s is not a readable glossary" % name)
+        if not isinstance(d, dict) or not isinstance(d.get("characters", []), list) or not isinstance(d.get("terms", []), list):
+            raise ValueError("the backup %s is not a glossary" % name)
+        bdir.mkdir(parents=True, exist_ok=True)
+        safety = bdir / ("glossary-before-restore-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+        write_text(safety, read_text(pdir(slug) / "glossary.json", "{}"))
+        write_text(pdir(slug) / "glossary.json", text)
+        gl = load_glossary(slug)
+    return {"restored": name, "safety_backup": safety.name, "characters": len(gl.get("characters", [])),
+            "terms": len(gl.get("terms", [])), "glossary": gl}
+
+
 def default_settings():
     d = dict(load_prompts().get("defaults", {}))
     d.setdefault("ollama_url", "http://127.0.0.1:11434")

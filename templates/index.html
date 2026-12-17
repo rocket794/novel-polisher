@@ -284,7 +284,11 @@ html.tv #dispCtl label { color:#f5f5f5; }
   </div>
   <button id="saveGloss" class="primary">Save glossary</button>
   <button id="clearGloss" class="danger" title="Remove all glossary entries so auto-glossary rebuilds them on the next run">Clear glossary</button>
+  <button id="gAudit" type="button" title="Check every character's aliases against the book (no model): aliases named together with their character as two people, or with the other gender, are listed so you can split them out">Audit aliases</button>
+  <button id="gRestore" type="button" title="Put back an earlier glossary from glossary_backups/ (the current one is backed up first)">Restore backup</button>
   <span class="muted" style="margin-left:10px">Rows you edit become your own entries; auto-glossary never overwrites them.</span>
+  <div class="card" id="gbCard" style="display:none;margin-top:14px"></div>
+  <div class="card" id="gaCard" style="display:none;margin-top:14px"></div>
   <div class="card" id="grCard" style="margin-top:14px">
     <h3>Review glossary with a model</h3>
     <p class="muted">A model checks every automatic character entry, one at a time, and suggests removing labels and titles that are not names ("Woman A", "Her Majesty"), renaming badly written names, adding another name of a character as its alias, or fixing a wrong gender. Nothing changes until you tick suggestions and press Apply. A backup of the glossary is saved first. Stop any time; Start goes on where it stopped.</p>
@@ -965,7 +969,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   }
   function change(p) {
     if (p.action === "remove") return "remove";
-    if (isAlias(p)) return "add as alias of <b>" + esc(p.merge_with || p.new_name) + "</b>";
+    if (isAlias(p)) return (p.twin ? "same name, other spelling: " : "") + "add as alias of <b>" + esc(p.merge_with || p.new_name) + "</b>";
     if (isMerge(p)) return "merge with <b>" + esc(p.merge_with || p.new_name) + "</b>?" + (p.merge_with && p.merge_with !== p.new_name ? " <span class='muted'>(suggested: " + esc(p.new_name) + ")</span>" : "");
     if (p.action === "rename") return (p.kind === "spacing" ? "fix spelling to <b>" : "rename to <b>") + esc(p.new_name) + "</b>" + (p.gender ? " (" + esc(p.gender) + ", " + esc(p.pronouns) + ")" : "");
     if (p.action === "fix_gender") return esc(p.cur_gender || "?") + " &rarr; <b>" + esc(p.gender) + "</b> (" + esc(p.pronouns) + ")";
@@ -982,6 +986,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     /* 1.4.2: how many entries the program decided itself and how many the model checked */
     if (j.code_kept_total || j.code_removed_total || j.model_total) {
       t += " " + (j.code_kept_total || 0) + " kept by the program (clean names, no model call), " + (j.code_removed_total || 0) + " not-names found by the program, " + (j.model_total || 0) + " checked by the model.";
+      if (j.code_twin_total) t += " " + j.code_twin_total + " same-letter spellings decided by the program.";
     }
     if (run && (j.run_fast || j.run_thinking)) t += " This run: " + (j.run_fast || 0) + " quick model answers, " + (j.run_thinking || 0) + " re-checked with thinking.";
     if (j.skipped_total) t += " " + j.skipped_total + " skipped (the model refused or gave an unreadable answer; those entries are unchanged).";
@@ -1032,6 +1037,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     if (gen.length) h += "<h4 style='margin:14px 0 4px'>Gender suggestions (check carefully)</h4>" +
       "<p class='muted'>The program counted he/she after the name and Brother/Mr./Uncle or Sister/Mrs./Miss/Aunt before it, in every chapter, leaving out quoted speech and pronouns that belong to another person. These are shown only when that count clearly supports the change. Tick all does not tick them: read the quotes and tick each one yourself.</p>" +
       "<table><thead>" + head + "</thead><tbody>" + gen.map(function (i) { return row(i, "grTickG"); }).join("") + "</tbody></table>";
+    if (j.twin_suggestions) h += "<p class='muted'>" + j.twin_suggestions + " of these were found by the program (1.4.4): rows with the same letters as another character, only spaces, hyphens or capitals differ. They need no review run.</p>";
     if (j.gender_dropped_total) h += "<p class='muted'>" + j.gender_dropped_total + " gender change(s) the model suggested were left out because the book's text does not clearly support them.</p>";
     $("grProps").innerHTML = h;
     $("grAll").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick"), function (c) { c.checked = true; }); };
@@ -1090,6 +1096,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     refreshGR();
   }
   $("grTabAll").onclick = function () { setGrTab(false); };
+  (function () { var b = document.createElement("button"); b.id = "grRefreshAfterRestore"; b.type = "button"; b.style.display = "none"; b.onclick = function () { GR.sig = null; refreshGR(); }; document.body.appendChild(b); })();
   $("grTabSkipped").onclick = function () { setGrTab(true); };
   $("grRetrySkipped").onclick = function () {
     api("POST", base() + "/start", { model: $("grModel").value, retry_skipped: true }).then(function (j) { GR.sig = null; render(j); refreshGR(); }).catch(function (e) { banner(e.message); });
@@ -1104,6 +1111,92 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   });
   $("project").addEventListener("change", function () { GR.sig = null; $("grModel").value = ""; setTimeout(function () { GM.autoTried = false; loadModelsGR(); refreshGR(); }, 800); });
   if (slug()) { loadModelsGR(); refreshGR(); }
+})();
+</script>
+<script id="ga-script">
+/* 1.4.4: Audit aliases (second pass after a big Apply, code only) and Restore backup */
+(function () {
+  function gbase() { return "/api/projects/" + encodeURIComponent((window.S && S.slug) || "") + "/glossary"; }
+  function reloadGlossary(g) {
+    if (g) { S.gloss = g; renderGlossary(); } else if (typeof loadGlossary === "function") loadGlossary();
+    if (typeof refresh === "function") refresh(false);
+    var rb = document.getElementById("grRefreshAfterRestore"); if (rb) rb.click();
+  }
+  /* ---- Audit aliases ---- */
+  var GA = { items: [] };
+  function gaRender(j) {
+    var box = $("gaCard"); box.style.display = "";
+    var it = j.items || []; GA.items = it;
+    var h = "<h3>Audit aliases</h3><p class='muted'>Checked " + (j.aliases_checked || 0) + " aliases of " + (j.characters_checked || 0) + " characters in " + (j.chapters || 0) + " chapters (" + (j.sec || 0) + " s, no model). " +
+      "An alias is listed when the book names it together with its character as two people (\"X looked at Y\", \"X and Y\", \"'Y,' X said\") in 2 or more sentences, or when its own he/she count clearly shows the other gender. " +
+      "Split out moves the alias back to its own character row; a backup of the glossary is saved first.</p>";
+    if (!it.length) { box.innerHTML = h + "<p>No aliases look like a different person. <button id='gaClose' type='button'>Close</button></p>"; $("gaClose").onclick = function () { box.style.display = "none"; }; return; }
+    h += "<p>" + it.length + " alias(es) to check. <button id='gaAll' type='button'>Tick all</button> <button id='gaNone' type='button'>Untick all</button> <button id='gaSplit' type='button' class='primary'>Split selected out</button> <button id='gaClose' type='button'>Close</button></p>";
+    h += "<table><thead><tr><th style='width:30px'></th><th style='width:18%'>Character</th><th style='width:16%'>Alias</th><th>Why</th><th style='width:90px'></th></tr></thead><tbody>" +
+      it.map(function (x, i) {
+        var ex = (x.excerpts || []).map(function (e) { return "<div class='muted' style='font-size:12px;margin-top:2px'>ch. " + esc(e.ch) + ": &ldquo;" + esc(e.q) + "&rdquo;</div>"; }).join("");
+        var g = x.detected_gender ? " <span class='muted'>(text: " + esc(x.detected_gender) + ")</span>" : "";
+        return "<tr><td><input type='checkbox' class='gaTick' data-i='" + i + "'></td><td>" + esc(x.main) + " <span class='muted'>(" + esc(x.main_gender || "") + ")</span></td><td><b>" + esc(x.alias) + "</b>" + g + "</td><td>" + esc(x.reason) + ex + "</td><td><button type='button' class='gaOne' data-i='" + i + "'>Split out</button></td></tr>";
+      }).join("") + "</tbody></table>";
+    box.innerHTML = h;
+    $("gaClose").onclick = function () { box.style.display = "none"; };
+    $("gaAll").onclick = function () { [].forEach.call(document.querySelectorAll(".gaTick"), function (c) { c.checked = true; }); };
+    $("gaNone").onclick = function () { [].forEach.call(document.querySelectorAll(".gaTick"), function (c) { c.checked = false; }); };
+    $("gaSplit").onclick = function () { gaSplit([].filter.call(document.querySelectorAll(".gaTick"), function (c) { return c.checked; }).map(function (c) { return GA.items[+c.dataset.i]; })); };
+    [].forEach.call(document.querySelectorAll(".gaOne"), function (b) { b.onclick = function () { gaSplit([GA.items[+b.dataset.i]]); }; });
+  }
+  function gaSplit(list) {
+    if (!list.length) { banner("Tick the aliases to split out first."); return; }
+    if (S.dirty) { banner("Save or reload the glossary first."); return; }
+    if (!confirm("Split " + list.length + " alias(es) out into their own character rows?\n\n" + list.map(function (x) { return "\u2022 " + x.alias + " (out of " + x.main + ")"; }).slice(0, 15).join("\n") +
+      (list.length > 15 ? "\n..." : "") + "\n\nA backup of the glossary is saved first.")) return;
+    api("POST", gbase() + "/split_alias", { items: list.map(function (x) { return { main: x.main, alias: x.alias, gender: x.detected_gender || "" }; }) })
+      .then(function (j) {
+        var r = j.result || {};
+        banner("Split out " + (r.split || 0) + " alias(es)" + ((r.missing || []).length ? " (not found any more: " + r.missing.join(", ") + ")" : "") + ". Backup: glossary_backups/" + (r.backup || ""), "info");
+        reloadGlossary(j.glossary);
+        var done = {}; (r.done || []).forEach(function (d) { done[(d.main + "|" + d.alias).toLowerCase()] = 1; });
+        gaRender({ items: GA.items.filter(function (x) { return !done[(x.main + "|" + x.alias).toLowerCase()]; }), aliases_checked: GA.last && GA.last.aliases_checked, characters_checked: GA.last && GA.last.characters_checked, chapters: GA.last && GA.last.chapters, sec: GA.last && GA.last.sec });
+      })
+      .catch(function (e) { banner(e.message); });
+  }
+  $("gAudit").onclick = function () {
+    if (!S.slug) return;
+    var b = $("gAudit"); b.disabled = true; b.textContent = "Auditing aliases...";
+    api("GET", gbase() + "/audit_aliases").then(function (j) { GA.last = j; gaRender(j); })
+      .catch(function (e) { banner(e.message); })
+      .then(function () { b.disabled = false; b.textContent = "Audit aliases"; });
+  };
+  /* ---- Restore backup ---- */
+  function gbRender(list) {
+    var box = $("gbCard"); box.style.display = "";
+    var h = "<h3>Restore a glossary backup</h3><p class='muted'>A backup is saved before every Apply, Merge into, Split out and Restore. Restoring copies the chosen backup over the glossary; the glossary as it is now is backed up first, so you can go back again.</p>";
+    if (!list.length) { box.innerHTML = h + "<p>No backups yet. <button id='gbClose' type='button'>Close</button></p>"; $("gbClose").onclick = function () { box.style.display = "none"; }; return; }
+    h += "<div class='row'><select id='gbSel' style='min-width:420px'>" + list.map(function (b) {
+      return "<option value='" + esc(b.name) + "'>" + esc(b.date) + " \u2014 " + b.characters + " characters, " + b.terms + " terms" + (b.before_restore ? " (saved before a restore)" : "") + (b.ok ? "" : " (unreadable)") + "</option>";
+    }).join("") + "</select> <button id='gbGo' type='button' class='primary'>Restore</button> <button id='gbClose' type='button'>Close</button></div><div id='gbName' class='muted' style='font-size:12px;margin-top:4px'></div>";
+    box.innerHTML = h;
+    function showName() { $("gbName").textContent = "File: glossary_backups/" + $("gbSel").value; }
+    $("gbSel").onchange = showName; showName();
+    $("gbClose").onclick = function () { box.style.display = "none"; };
+    $("gbGo").onclick = function () {
+      var name = $("gbSel").value, opt = $("gbSel").options[$("gbSel").selectedIndex];
+      if (!name) return;
+      if (S.dirty && !confirm("You have unsaved edits on this page; they are lost. Continue?")) return;
+      if (!confirm("Restore the glossary from " + (opt ? opt.textContent : name) + "?\n\nThe glossary as it is now is backed up first.")) return;
+      api("POST", gbase() + "/restore", { name: name }).then(function (j) {
+        var r = j.result || {};
+        S.dirty = false;
+        banner("Restored " + r.restored + " (" + r.characters + " characters, " + r.terms + " terms). The glossary before the restore is saved as glossary_backups/" + r.safety_backup + ".", "info");
+        box.style.display = "none";
+        reloadGlossary(j.glossary);
+      }).catch(function (e) { banner(e.message); });
+    };
+  }
+  $("gRestore").onclick = function () {
+    if (!S.slug) return;
+    api("GET", gbase() + "/backups").then(function (j) { gbRender(j.backups || []); }).catch(function (e) { banner(e.message); });
+  };
 })();
 </script>
 <script id="upd-script">

@@ -280,6 +280,58 @@ def api_glossary_merge(slug):
     return jsonify({"ok": True, "glossary": gl, "result": res})
 
 
+# ---------------------------------------------------------------- 1.4.4: Restore backup and Audit aliases
+@app.get("/api/projects/<slug>/glossary/backups")
+def api_glossary_backups(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "backups": P.list_glossary_backups(slug)})
+
+
+@app.post("/api/projects/<slug>/glossary/restore")
+def api_glossary_restore(slug):
+    """Copy a backup from glossary_backups/ over glossary.json (the current one is backed up first)."""
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if GR.REVIEW.get("running") and GR.REVIEW.get("slug") == slug:
+        return err("the glossary review is running on this book; stop it before restoring a backup", 409)
+    try:
+        res = P.restore_glossary_backup(slug, d.get("name"))
+    except ValueError as e:
+        return err(e, 400)
+    except RuntimeError as e:
+        return err(e, 409)
+    gl = res.pop("glossary", None)
+    return jsonify({"ok": True, "result": res, "glossary": gl})
+
+
+@app.get("/api/projects/<slug>/glossary/audit_aliases")
+def api_glossary_audit_aliases(slug):
+    """Aliases that look like a different person (same-sentence check and pronoun check, no model)."""
+    _proj_or_404(slug)
+    try:
+        return jsonify(dict(GR.audit_aliases(slug), ok=True))
+    except RuntimeError as e:
+        return err(e, 409)
+
+
+@app.post("/api/projects/<slug>/glossary/split_alias")
+def api_glossary_split_alias(slug):
+    """Split ticked aliases out of their character into their own rows (backup first)."""
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    items = d.get("items")
+    if items is None and d.get("alias"):
+        items = [{"main": d.get("main"), "alias": d.get("alias"), "gender": d.get("gender")}]
+    try:
+        res = GR.split_aliases(slug, items or [])
+    except ValueError as e:
+        return err(e, 400)
+    except RuntimeError as e:
+        return err(e, 409)
+    gl = res.pop("glossary", None)
+    return jsonify({"ok": True, "result": res, "glossary": gl})
+
+
 @app.post("/api/projects/<slug>/glossary/clear")
 def api_glossary_clear(slug):
     _proj_or_404(slug)

@@ -903,7 +903,7 @@ def status(slug):
         autos = [c for c in gl.get("characters", []) if c.get("auto")]
         applied = set(st.get("applied", []))
         props, reviewed_now, skipped_now = [], 0, 0
-        code_kept, code_removed, by_model = 0, 0, 0
+        code_kept, code_removed, by_model, code_twin = 0, 0, 0, 0
         for k, r in st.get("reviewed", {}).items():
             c = by.get(k)
             if c and r.get("snapshot") == _snap(c):
@@ -911,7 +911,9 @@ def status(slug):
                 if c.get("auto"):
                     reviewed_now += 1
                     if r.get("by_code"):        # 1.4.2: how many were decided by the program vs checked by the model
-                        if r.get("action") == "keep":
+                        if r.get("twin_of"):
+                            code_twin += 1      # 1.4.4: same-letter twin, decided without the model
+                        elif r.get("action") == "keep":
                             code_kept += 1
                         else:
                             code_removed += 1
@@ -919,9 +921,19 @@ def status(slug):
                         by_model += 1
                 if r.get("action") == "skipped":
                     skipped_now += 1
-                elif r.get("action") != "keep" and k not in applied:
-                    props.append(dict(r, key=k, first_ch=c.get("first_ch"), seen=c.get("seen"),
-                                      cur_gender=c.get("gender", ""), cur_pronouns=c.get("pronouns", "")))
+        # 1.4.4: the suggestions shown are the saved ones re-sorted by the program checks (twins, title aliases, guards),
+        # also for a review saved by 1.4.3, without asking the model again
+        twin_synth = 0
+        for k, r in resolve_all(st, gl.get("characters", [])).items():
+            c = by.get(k)
+            if c is None or r.get("action") in ("keep", "skipped"):
+                continue
+            if r.get("twin_synth"):
+                twin_synth += 1
+            elif k in applied:
+                continue
+            props.append(dict(r, key=k, first_ch=c.get("first_ch"), seen=c.get("seen"),
+                              cur_gender=c.get("gender", ""), cur_pronouns=c.get("pronouns", "")))
         props.sort(key=lambda p: (int(p.get("first_ch") or 0), p.get("name", "").lower()))
         dropped = sum(1 for k, r in st.get("reviewed", {}).items() if r.get("dropped_gender") and by.get(k) is not None
                       and r.get("snapshot") == _snap(by[k]))
@@ -934,7 +946,8 @@ def status(slug):
         skips.sort(key=lambda x: (int(x.get("first_ch") or 0), x["name"].lower()))
         out.update({"proposals": props, "gender_dropped_total": dropped, "skipped_list": skips, "auto_total": len(autos), "reviewed_total": reviewed_now,
                     "skipped_total": skipped_now, "saved_model": st.get("model", ""), "updated": st.get("updated"),
-                    "code_kept_total": code_kept, "code_removed_total": code_removed, "model_total": by_model})
+                    "code_kept_total": code_kept, "code_removed_total": code_removed, "model_total": by_model,
+                    "code_twin_total": code_twin, "twin_suggestions": twin_synth})
     return out
 
 
@@ -1025,6 +1038,7 @@ def _worker(slug, model):
         gl = P.load_glossary(slug)
         idx = name_index(gl.get("characters", []))     # 1.4.1: rename check
         twins = twin_index(gl.get("characters", []))   # 1.4.2: near-duplicate check for the code auto-keep
+        canon, _members = twin_groups(gl.get("characters", []))   # 1.4.4: same-letter twins are decided by the program
         todo = []
         for c in gl.get("characters", []):
             k = P._key(c.get("name"))
@@ -1047,7 +1061,14 @@ def _worker(slug, model):
                 think_use = think
             t_entry = time.time()
             try:
-                res = review_one(settings, prompts, model, think_use, book_title, slug, c, twins=twins)
+                top = canon.get(id(c))
+                if top is not None and not code_decision(c):
+                    # 1.4.4: the same letters as another entry: no model call; shown as "add as alias of" (resolve_all)
+                    res = {"action": "keep", "new_name": "", "gender": "", "pronouns": "", "by_code": True,
+                           "twin_of": top.get("name", ""),
+                           "reason": "Same name as %s written differently (decided by the program, without the model)." % top.get("name", "")}
+                else:
+                    res = review_one(settings, prompts, model, think_use, book_title, slug, c, twins=twins)
                 res = check_rename(res, c, idx)      # 1.4.1: the program decides spacing fix / merge / keep
                 if res.get("by_code"):
                     REVIEW["run_code_kept" if res.get("action") == "keep" else "run_code_removed"] += 1
@@ -1128,8 +1149,9 @@ def apply(slug, keys):
         chars = gl.get("characters", [])
         by = {P._key(c.get("name")): c for c in chars}
         drop, n = set(), {"remove": 0, "rename": 0, "merged": 0, "alias": 0, "fix_gender": 0, "skipped": 0}
+        resolved = resolve_all(st, chars)     # 1.4.4: the same re-sorted suggestions the list shows (twins included)
         for k in keys:
-            r = st["reviewed"].get(k)
+            r = resolved.get(k)
             c = by.get(k)
             if not r or not c or id(c) in drop or r.get("snapshot") != _snap(c):
                 n["skipped"] += 1
@@ -1155,7 +1177,7 @@ def apply(slug, keys):
                     if c.get("first_ch") and (not other.get("first_ch") or int(c["first_ch"]) < int(other["first_ch"])):
                         other["first_ch"] = c["first_ch"]
                     drop.add(id(c))
-                    n["alias" if r.get("kind") == "alias" else "merged"] += 1
+                    n["alias" if r.get("kind") in ("alias", "spacing") else "merged"] += 1
                 else:
                     c["name"] = r["new_name"]
                     by[nk] = c
@@ -1179,6 +1201,462 @@ def apply(slug, keys):
         P.write_json(state_path(slug), st)
     n["backup"] = backup.name
     return n
+
+
+# ---------------------------------------------------------------- 1.4.4: program checks on top of the saved review
+# Root causes found in the 1.4.3 review on mum's PC (logs B_GGI_20261217-201637):
+#  1. About 90 same-letter twins ("He Lianrongjiu" / "Helian Rongjiu", "Murongliang" / "Murong Liang", "Lizheng" /
+#     "Li Zheng") were kept: the quick pass ("keep unless clearly wrong") said keep, although the program can see that
+#     the letters are the same. The program now suggests folding the less used spelling into the main one itself.
+#  2. Title forms whose notes say "alias of X" ("Ninth Brother", "Ninth Young Master", "Ama") were marked Remove by the
+#     not-a-name check, which never read the notes. They now become "Add as alias of X" when X is in the glossary.
+#  3. "Add as alias" trusted the notes alone: a male entry went into a female character ("Murong Ling" -> "Murong
+#     Lingran"), and "Jiuge" / "He Lianhan" went to Murong Lingran while their same-letter twins ("Jiu Ge", "Helianhan")
+#     are someone else. Those now go to the unticked "Merge suggestions".
+# All three run whenever the review list is shown or applied (resolve_all), so a review saved by 1.4.3 is re-sorted
+# without asking the model again. A running review also decides twins itself, without a model call.
+TWIN_MIN_LETTERS = 4
+
+
+def _seen_n(c):
+    try:
+        return int(c.get("seen") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _first_n(c):
+    try:
+        return int(c.get("first_ch") or 0) or 10 ** 9
+    except (TypeError, ValueError):
+        return 10 ** 9
+
+
+def _well_written(name):
+    """2: several words, each starting with a capital ("Murong Liang"); 1: one capitalised word; 0: anything else."""
+    ws = str(name or "").split()
+    if not ws or not all(w[:1].isupper() for w in ws):
+        return 0
+    return 2 if len(ws) > 1 else 1
+
+
+def _canon_rank(c):
+    """Which spelling of a same-letter group stays: your own entry first, then the one seen most, then the properly
+    spaced and capitalised one, then the one met first."""
+    return (0 if c.get("auto") else 1, _seen_n(c), _well_written(c.get("name")), -_first_n(c), str(c.get("name") or ""))
+
+
+def twin_groups(chars):
+    """Same-letter spellings (spaces, hyphens, apostrophes and case ignored). Returns (canon, members):
+    canon[id(entry)] = the entry it should fold into (only for the entries that are not the main spelling),
+    members[id(entry)] = every entry of its group. An entry spelled like another character's alias (letters only) belongs
+    to that character."""
+    chars = [c for c in chars or [] if isinstance(c, dict) and str(c.get("name") or "").strip()]
+    by_l = {}
+    for c in chars:
+        k = letters(c.get("name"))
+        if len(k) >= TWIN_MIN_LETTERS:
+            by_l.setdefault(k, []).append(c)
+    canon, members = {}, {}
+    for g in by_l.values():
+        if len(g) < 2:
+            continue
+        top = max(g, key=_canon_rank)
+        for c in g:
+            members[id(c)] = g
+            if c is not top:
+                canon[id(c)] = top
+    owner = {}
+    for c in chars:
+        own = letters(c.get("name"))
+        for a in [c.get("target")] + (list(c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []):
+            la = letters(a)
+            if len(la) >= TWIN_MIN_LETTERS and la != own:
+                owner.setdefault(la, {})[id(c)] = c
+    for c in chars:
+        if id(c) in members:
+            continue
+        os_ = [o for o in owner.get(letters(c.get("name")), {}).values() if o is not c]
+        if len(os_) == 1:
+            canon[id(c)] = os_[0]
+            members[id(c)] = [c, os_[0]]
+    return canon, members
+
+
+def _gender_conflict(c, x):
+    """Why c cannot be another name of x because of the saved genders or a gendered title, or ""."""
+    gc, gx = P._norm_gender(c.get("gender")), P._norm_gender(x.get("gender"))
+    if gc in ("male", "female") and gx in ("male", "female") and gc != gx:
+        return "%s is saved as %s, but %s is %s" % (c.get("name"), gc, x.get("name"), gx)
+    return P.title_conflict(c.get("name"), x) or ""
+
+
+def _res_target(r, c, by, idx):
+    """The entry a (checked) result sends c to: the character of a rename/alias/merge, or c itself."""
+    if isinstance(r, dict) and r.get("action") == "rename":
+        n = r.get("merge_with") or r.get("new_name")
+        o = by.get(P._key(n)) or find_other(idx, n, c)
+        if o is not None and o is not c:
+            return o
+    return c
+
+
+def _twin_clash(c, x, members, out, by, idx):
+    """Why c cannot be an alias of x because an entry with the same letters as c is (or goes to) another character,
+    or "". Entries in c's own same-letter group are the same name, so a fold inside the group is never a clash."""
+    group = members.get(id(c)) or []
+    if any(t is x for t in group):
+        return ""
+    for t in group:
+        if t is c:
+            continue
+        tt = _res_target(out.get(P._key(t.get("name"))), t, by, idx)
+        if tt is x:
+            continue
+        if tt is t:
+            return "%s has the same letters and is a separate character" % t.get("name")
+        return "%s has the same letters and goes to %s" % (t.get("name"), tt.get("name"))
+    return ""
+
+
+_ALIAS_TARGET_RX = re.compile(
+    r"(?:\b(?:alias|nick-?name|pet\s+name|short(?:ened)?\s+(?:name|form)|another\s+name|other\s+name|title\s+form|"
+    r"form\s+of\s+address|courtesy\s+name|childhood\s+name|milk\s+name|diminutive|way\s+of\s+addressing)\s+"
+    r"(?:of|for|used\s+for)|\bshort\s+for|\bsame\s+(?:person|character)\s+as|\b(?:also\s+called|also\s+known\s+as|a\.?k\.?a\.?))"
+    r"\s+(?:the\s+)?([A-Z][\w'\u2019-]*(?:\s+[A-Z][\w'\u2019-]*){0,3})", re.I)
+_ALIAS_OWNER_RX = re.compile(
+    r"([A-Z][\w-]*(?:\s+[A-Z][\w-]*){0,3})\s*['\u2019]s?\s+(?:alias|nick-?name|pet\s+name|short\s+name|title|"
+    r"another\s+name|other\s+name|courtesy\s+name|form\s+of\s+address)\b")
+
+
+def note_alias_target(c, idx):
+    """The existing character (not c) that c's notes call it another name of ("alias of X", "nickname for X", "short for
+    X", "also called X", "X's nickname"), or None."""
+    t = str(c.get("notes") or "")
+    if not t:
+        return None
+    cands = [m.group(1) for m in _ALIAS_TARGET_RX.finditer(t)] + [m.group(1) for m in _ALIAS_OWNER_RX.finditer(t)]
+    for cand in cands:
+        ws = cand.split()
+        for n in range(len(ws), 0, -1):            # "alias of Helian Rongjiu When ..." -> try the shorter forms too
+            name = " ".join(ws[:n]).strip(" ,.;:'\u2019-")
+            if len(letters(name)) < 2:
+                continue
+            o = find_other(idx, name, c)
+            if o is not None and o is not c and P.says_alias_of(t, [name]):
+                return o
+    return None
+
+
+def resolve_all(st, chars):
+    """The review results as they should be shown and applied now: the saved results with the rename check (1.4.1),
+    plus the 1.4.4 program checks. Returns {key: result} for entries that are in the glossary (results whose entry was
+    edited since the review are left out). Results made by the program here have "by_code"; twins have "twin_synth"."""
+    chars = [c for c in chars or [] if isinstance(c, dict) and str(c.get("name") or "").strip()]
+    by = {P._key(c.get("name")): c for c in chars}
+    idx = name_index(chars)
+    canon, members = twin_groups(chars)
+    out = {}
+    for k, r in ((st or {}).get("reviewed") or {}).items():
+        c = by.get(k)
+        if c is not None and isinstance(r, dict) and r.get("snapshot") == _snap(c):
+            out[k] = check_rename(r, c, idx)
+    # a spelling fix to an existing entry folds into it: remember which one (the guards below need it)
+    for k, r in list(out.items()):
+        if r.get("action") == "rename" and r.get("kind") == "spacing" and not r.get("merge_with"):
+            o = find_other(idx, r.get("new_name"), by[k])
+            if o is not None:
+                out[k] = dict(r, merge_with=o.get("name"))
+    # 2. "remove" of a title form whose notes say it is another name of a character in the glossary: add as alias
+    for k, r in list(out.items()):
+        if r.get("action") != "remove":
+            continue
+        c = by[k]
+        x = note_alias_target(c, idx)
+        if x is None:
+            continue
+        why = _gender_conflict(c, x) or _twin_clash(c, x, members, out, by, idx)
+        if why:
+            out[k] = dict(r, alias_blocked=why, reason=(str(r.get("reason") or "") + " (The notes call it another name "
+                          "of %s, but %s, so it is not added as an alias.)" % (x.get("name"), why))[:400])
+            continue
+        out[k] = {"action": "rename", "new_name": x.get("name"), "gender": "", "pronouns": "", "kind": "alias",
+                  "as_alias": True, "merge_with": x.get("name"), "by_code": True, "was_remove": True,
+                  "name": r.get("name") or c.get("name"), "snapshot": r.get("snapshot"),
+                  "reason": ("The notes say this is another name of %s, so it is kept as an alias instead of removed "
+                             "(decided by the program; it was: %s)" % (x.get("name"), r.get("reason") or "remove"))[:400]}
+    # 1. same-letter twins: the less used spelling folds into the main one
+    for c in chars:
+        top = canon.get(id(c))
+        if top is None or not c.get("auto"):
+            continue
+        k = P._key(c.get("name"))
+        r = out.get(k)
+        if r is not None and r.get("action") not in ("keep", "skipped"):
+            continue                    # a stronger suggestion (remove, gender, another rename) stays
+        rt = out.get(P._key(top.get("name")))
+        if rt is not None and rt.get("action") == "remove":
+            continue                    # the main spelling itself is not a name
+        why = _gender_conflict(c, top)
+        if not why and (is_relative_of(c.get("notes"), top.get("name")) or is_relative_of(top.get("notes"), c.get("name"))):
+            why = "the notes say they are relatives"
+        same = letters(c.get("name")) == letters(top.get("name"))
+        what = ("the same letters as %s (only spaces, hyphens or capitals differ)" % top.get("name") if same else
+                "spelled like %s, an alias of %s" % (next((a for a in _forms(top) if letters(a) == letters(c.get("name"))),
+                                                          top.get("name")), top.get("name")))
+        res = {"action": "rename", "new_name": top.get("name"), "gender": "", "pronouns": "",
+               "kind": "merge" if why else "alias", "merge_with": top.get("name"), "twin": True, "twin_synth": True,
+               "by_code": True, "name": c.get("name"), "snapshot": _snap(c)}
+        if why:
+            res["guard"] = why
+            res["reason"] = ("Program: %s, but %s. Merge only if they are the same person." % (what, why))[:400]
+        else:
+            res["as_alias"] = True
+            res["reason"] = ("Program: %s, seen %d times there and %d times here. The row becomes an alias of %s." % (
+                what, _seen_n(top), _seen_n(c), top.get("name")))[:400]
+        out[k] = res
+    # 3. "add as alias" needs matching genders and no same-letter twin that is someone else
+    for k, r in list(out.items()):
+        if r.get("action") != "rename" or r.get("twin_synth") or r.get("kind") not in ("alias", "spacing"):
+            continue
+        c = by[k]
+        x = by.get(P._key(r.get("merge_with") or r.get("new_name"))) or find_other(idx, r.get("merge_with") or r.get("new_name"), c)
+        if x is None or x is c:
+            continue
+        why = _gender_conflict(c, x) or _twin_clash(c, x, members, out, by, idx)
+        if why:
+            out[k] = dict(r, kind="merge", merge_with=x.get("name"), gender="", pronouns="", guard=why,
+                          reason=("Not added as an alias by the program: %s. %s" % (why, r.get("reason") or ""))[:400])
+    return out
+
+
+# ---------------------------------------------------------------- 1.4.4: Audit aliases (second pass, code only)
+# After a big Apply, a wrong alias hides inside a character's row. The audit reads the chapters once (no model) and
+# flags an alias when the book shows it as another person: named together with the character in the same sentence
+# with an action or speech between them ("X looked at Y", "X and Y", "'Y,' X said") in 2+ sentences, or the alias's
+# own pronoun count clearly shows the other gender. "Split out" moves it back to its own row (with a backup).
+AUDIT_WINDOW = 120
+AUDIT_MIN_SENTENCES = 2
+_AUDIT_WORD = re.compile(r"(?<![A-Za-z'\u2019])[A-Za-z][A-Za-z'\u2019]*")
+_AUDIT_BREAK = re.compile(r"[.!?](?![\"'\u201d\u2019])|\n")
+_AUDIT_APPOS = re.compile(r"^[\s,(\[\-\u2014\u2013]*(?:also\s+called|also\s+known\s+as|known\s+as|called|named|nicknamed|"
+                          r"a\.?k\.?a\.?|or|alias|that\s+is|i\.e\.)?[\s,)\]\-\u2014\u2013:]*$", re.I)
+_AUDIT_ACT = re.compile(r"\b(?:and|with|to|at|toward|towards|said|says|asked|told|tells|looked|looks|glanced|stared|"
+                        r"smiled|nodded|called|shouted|yelled|replied|answered|whispered|turned|walked|ran|hit|slapped|"
+                        r"grabbed|pulled|pushed|hugged|kissed|followed|helped|handed|gave|saw|watched|met|married|beside|"
+                        r"behind|against|scolded|thanked|greeted|than|while|for|from|patted|held|took|let|brought)\b", re.I)
+_AUDIT_QUOTE = re.compile("[\"\u201c\u201d]")
+_AUDIT = {"running": False}
+
+
+class _M(object):
+    """A small stand-in for a regex match (for _vote)."""
+    __slots__ = ("s", "e", "t")
+
+    def __init__(self, s, e, t):
+        self.s, self.e, self.t = s, e, t
+
+    def start(self):
+        return self.s
+
+    def end(self):
+        return self.e
+
+    def group(self, _n=0):
+        return self.t
+
+
+def audit_aliases(slug):
+    """Flag aliases that look like a different person. Pure code, one pass over the chapters."""
+    if _AUDIT["running"]:
+        raise RuntimeError("the alias audit is already running")
+    _AUDIT["running"] = True
+    t0 = time.time()
+    try:
+        gl = P.load_glossary(slug)
+        chars = [c for c in gl.get("characters", []) if isinstance(c, dict) and str(c.get("name") or "").strip()
+                 and isinstance(c.get("aliases"), list) and c.get("aliases")]
+        forms = {}            # form as written -> [(character index, "main" | "alias")]
+        for i, c in enumerate(chars):
+            mains = [x for x in [c.get("name"), c.get("target")] if str(x or "").strip()]
+            als = P.alias_list(c.get("aliases") or [], c.get("name"))
+            mk = {P._key(x) for x in mains}
+            for f in mains:
+                forms.setdefault(str(f).strip(), []).append((i, "main"))
+            for a in als:
+                if P._key(a) not in mk and len(letters(a)) >= 2:
+                    forms.setdefault(a, []).append((i, "alias"))
+        first = {}
+        for f in forms:
+            m = _AUDIT_WORD.match(f)
+            if m:
+                first.setdefault(m.group(0), []).append(f)
+        for v in first.values():
+            v.sort(key=len, reverse=True)
+        total = _chapter_count(slug) if chars else 0
+        pairs = {}            # (character index, alias key) -> {"sent": set, "chs": set, "ex": [...]}
+        votes = {}            # alias form -> {"male", "female", "ex": {"male": [], "female": []}}
+        alias_forms = {f for f, lst in forms.items() if any(r == "alias" for _, r in lst)}
+        for n in range(1, total + 1):
+            t = _chapter_text(slug, n)
+            if not t:
+                continue
+            for pi, para in enumerate(t.split("\n")):
+                if len(para) < 3:
+                    continue
+                hits, last = [], -1
+                for m in _AUDIT_WORD.finditer(para):
+                    if m.start() < last:
+                        continue
+                    cands = first.get(m.group(0))
+                    if not cands:
+                        continue
+                    for f in cands:
+                        e = m.start() + len(f)
+                        if para.startswith(f, m.start()) and not (e < len(para) and para[e].isalpha()):
+                            hits.append((m.start(), e, f))
+                            last = e
+                            break
+                if not hits:
+                    continue
+                nq = None
+                for s, e, f in hits:
+                    if f not in alias_forms:
+                        continue
+                    v = votes.setdefault(f, {"male": 0, "female": 0, "ex": {"male": [], "female": []}})
+                    if v["male"] + v["female"] >= EV_MAX_VOTES:
+                        continue
+                    if nq is None:
+                        nq = _mask_quotes(para)
+                    own = set(re.findall(r"[A-Za-z]+", f))
+                    g = _vote(para, nq, _M(s, e, para[s:e]), own)
+                    if g:
+                        v[g] += 1
+                        if len(v["ex"][g]) < 2:
+                            v["ex"][g].append((n, _excerpt(para, _M(s, e, para[s:e]))))
+                if len(hits) < 2:
+                    continue
+                for i in range(len(hits)):
+                    si, ei, fi = hits[i]
+                    for j in range(i + 1, len(hits)):
+                        sj, ej, fj = hits[j]
+                        if sj - ei > AUDIT_WINDOW:
+                            break
+                        if P._key(fi) == P._key(fj):
+                            continue
+                        between = para[ei:sj]
+                        if _AUDIT_BREAK.search(between) or _AUDIT_APPOS.match(between):
+                            continue
+                        if not (_AUDIT_ACT.search(between) or _AUDIT_QUOTE.search(between)):
+                            continue
+                        for ci, ri in forms[fi]:
+                            for cj, rj in forms[fj]:
+                                if ci != cj or ri == rj:
+                                    continue
+                                af = fi if ri == "alias" else fj
+                                p = pairs.setdefault((ci, P._key(af)), {"alias": af, "sent": set(), "chs": set(), "ex": []})
+                                cut = max(para.rfind(". ", 0, si), para.rfind("! ", 0, si), para.rfind("? ", 0, si))
+                                key = (n, pi, cut)
+                                if key not in p["sent"]:
+                                    p["sent"].add(key)
+                                    p["chs"].add(n)
+                                    if len(p["ex"]) < 2:
+                                        a = max(0, si - 60)
+                                        b = min(len(para), ej + 60)
+                                        p["ex"].append((n, ("..." if a else "") + para[a:b].strip() + ("..." if b < len(para) else "")))
+        items = {}
+        for (ci, ak), p in pairs.items():
+            if len(p["sent"]) < AUDIT_MIN_SENTENCES:
+                continue
+            c = chars[ci]
+            it = items.setdefault((ci, ak), {"main": c.get("name"), "alias": p["alias"], "reasons": [], "excerpts": [],
+                                            "main_gender": P._norm_gender(c.get("gender")) or "unknown"})
+            it["together"] = len(p["sent"])
+            it["together_chapters"] = len(p["chs"])
+            it["reasons"].append("named together with %s in %d sentence(s) in %d chapter(s), as two people" % (
+                c.get("name"), len(p["sent"]), len(p["chs"])))
+            it["excerpts"] += [{"ch": ch, "q": q} for ch, q in p["ex"]]
+        for ci, c in enumerate(chars):
+            g = P._norm_gender(c.get("gender"))
+            if g not in ("male", "female"):
+                continue
+            for a in P.alias_list(c.get("aliases") or [], c.get("name")):
+                v = votes.get(a)
+                if not v:
+                    continue
+                clear = _clear_gender(v)
+                if not clear or clear == g:
+                    continue
+                it = items.setdefault((ci, P._key(a)), {"main": c.get("name"), "alias": a, "reasons": [], "excerpts": [],
+                                                       "main_gender": g})
+                it["reasons"].append("the text calls %s %s (%d %s, %d %s sign(s)), but %s is %s" % (
+                    a, clear, v[clear], clear, v[g], g, c.get("name"), g))
+                it["gender_clash"] = True
+                it["excerpts"] += [{"ch": ch, "q": q} for ch, q in v["ex"][clear][:1]]
+        for (ci, ak), it in items.items():
+            v = votes.get(it["alias"]) or {}
+            it["detected_gender"] = _clear_gender(v) or "" if v else ""
+            it["m"], it["f"] = int(v.get("male", 0) or 0), int(v.get("female", 0) or 0)
+            it["reason"] = "; ".join(it["reasons"])
+            it["excerpts"] = it["excerpts"][:3]
+        out = sorted(items.values(), key=lambda x: (str(x["main"]).lower(), str(x["alias"]).lower()))
+        return {"items": out, "characters_checked": len(chars), "aliases_checked": len(alias_forms), "chapters": total,
+                "sec": round(time.time() - t0, 1)}
+    finally:
+        _AUDIT["running"] = False
+
+
+def _drop_also_called(notes, alias):
+    """Remove alias from an "also called a, b, c" part of the notes (written there by add_aliases)."""
+    def fix(m):
+        keep = [x.strip() for x in m.group(2).split(",") if x.strip() and P._key(x) != P._key(alias)]
+        return (m.group(1) + ", ".join(keep)) if keep else ""
+    t = re.sub(r"(also called )([^;.]*)", fix, str(notes or ""), flags=re.I)
+    return re.sub(r"\s*;\s*(?=;|$)", "", t).strip(" ;")
+
+
+def split_aliases(slug, items):
+    """Split ticked aliases out of their character into their own rows. glossary.json is backed up first.
+    items: [{"main": name, "alias": alias, "gender": "male" | "female" | ""}]."""
+    want = []
+    for it in items or []:
+        if isinstance(it, dict) and str(it.get("main") or "").strip() and str(it.get("alias") or "").strip():
+            want.append((str(it["main"]).strip(), str(it["alias"]).strip(), str(it.get("gender") or "").strip().lower()))
+    if not want:
+        raise ValueError("nothing ticked")
+    with P._LOCK:
+        if P.JOB.get("running") and P.JOB.get("slug") == slug:
+            raise RuntimeError("a polish job is running on this book; stop it before splitting aliases")
+        if REVIEW.get("running") and REVIEW.get("slug") == slug:
+            raise RuntimeError("the glossary review is running on this book; stop it before splitting aliases")
+        backup = P.backup_glossary(slug)
+        gl = P.load_glossary(slug)
+        chars = gl.setdefault("characters", [])
+        by = {P._key(c.get("name")): c for c in chars if isinstance(c, dict)}
+        done, missing = [], []
+        for main, alias, g in want:
+            c = by.get(P._key(main))
+            als = P.alias_list((c or {}).get("aliases") or [], (c or {}).get("name"))
+            keep = [a for a in als if P._key(a) != P._key(alias)]
+            if c is None or len(keep) == len(als):
+                missing.append("%s (%s)" % (alias, main))
+                continue
+            c["aliases"] = keep
+            c["notes"] = _drop_also_called(c.get("notes"), alias)
+            c["auto"] = False
+            done.append({"alias": alias, "main": c.get("name")})
+            if P._key(alias) in by:
+                continue                      # a row with that name exists already: only the alias is removed
+            g = g if g in ("male", "female") else "unknown"
+            new = {"name": alias, "gender": g, "pronouns": P.GT_DEFAULT_PRONOUNS.get(g, ""), "auto": False,
+                   "notes": "Split out of %s's aliases by Audit aliases (a different person)." % c.get("name"), "seen": 1}
+            if c.get("first_ch"):
+                new["first_ch"] = c["first_ch"]
+            chars.append(new)
+            by[P._key(alias)] = new
+        gl = P.save_glossary(slug, gl)
+    _log("audit aliases: split %d out (%s); backup %s" % (len(done), slug, backup))
+    return {"split": len(done), "done": done, "missing": missing, "backup": backup, "glossary": gl}
 
 
 # ---------------------------------------------------------------- 1.3.7: review models and automatic download

@@ -1,34 +1,30 @@
 {
-    "version":  "1.3.9",
-    "tag":  "v1.3.9",
-    "released":  "2026-12-17",
-    "notes":  [
-                  "Review glossary: each entry now has at most 4 minutes. If an entry takes longer or fails, it is marked skipped with the reason and listed under \"Skipped entries\". The button \"Retry skipped\" reviews those entries again.",
-                  "Stop in Review glossary now stops right away, instead of waiting for the entry being checked.",
-                  "Review glossary is faster: entries that are clearly not names (like \"Woman A\" or \"Her Majesty\") are decided by the program itself, and the model thinks less per entry.",
-                  "\"Start over\" in Review glossary keeps a backup of the review results first.",
-                  "A chapter that was being polished when Novel Polisher was closed no longer stays marked \"working\". It goes back to \"pending\" when the program is closed or started again.",
-                  "The log file no longer fills up with routine messages, and now records real events such as review start and stop, timeouts, chapter errors, updates and log sharing.",
-                  "Send logs now also includes the glossary, the review results and each chapter\u0027s status and error text. Still no book text."
-              ],
-    "exe":  {
-                "_about":  "Release files for portable installs: https://github.com/\u003crepo\u003e/releases/download/\u003ctag\u003e/\u003cname\u003e. Updater.exe picks listen or plain to match the install and checks size + sha256.",
-                "assets":  {
-                               "listen":  {
-                                              "name":  "NovelPolisher-listen.exe",
-                                              "size":  72723347,
-                                              "sha256":  "e52a1d27621b6695cb3e400704996dd697c761b6828519789d93c21f8477e6b2"
-                                          },
-                               "plain":  {
-                                             "name":  "NovelPolisher-plain.exe",
-                                             "size":  32269060,
-                                             "sha256":  "0700854511d2c577ff97c1c2063765c37e34d629bf35aba3fd2b9e23ea20562c"
-                                         }
-                           },
-                "updater":  {
-                                "name":  "Updater.exe",
-                                "size":  10811438,
-                                "sha256":  "cfb264aefe469119edbf3bdd6cd24eaec4cc1637f0e03c7e60232a3329a1d43b"
-                            }
+    "version": "1.3.10",
+    "tag": "v1.3.10",
+    "released": "2026-12-17",
+    "notes": [
+        "Chapter list: a new \"Failed\" tab next to \"All\" shows only the chapters that failed, with the chapter number, title and error text, so you do not have to look for red dots. \"Retry failed\" polishes just those chapters again, and each failed chapter has its own \"Retry\" button.",
+        "Review glossary: a new \"Skipped\" tab shows only the entries that were skipped (failed or timed out), with the reason. \"Retry all\" reviews all of them again, and each entry has its own \"Retry\" button.",
+        "The tabs show how many failed chapters or skipped entries there are."
+    ],
+    "exe": {
+        "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
+        "assets": {
+            "listen": {
+                "name": "NovelPolisher-listen.exe",
+                "size": 72723347,
+                "sha256": "e52a1d27621b6695cb3e400704996dd697c761b6828519789d93c21f8477e6b2"
+            },
+            "plain": {
+                "name": "NovelPolisher-plain.exe",
+                "size": 32269060,
+                "sha256": "0700854511d2c577ff97c1c2063765c37e34d629bf35aba3fd2b9e23ea20562c"
             }
+        },
+        "updater": {
+            "name": "Updater.exe",
+            "size": 10811438,
+            "sha256": "cfb264aefe469119edbf3bdd6cd24eaec4cc1637f0e03c7e60232a3329a1d43b"
+        }
+    }
 }

@@ -150,6 +150,20 @@ def api_start(slug):
     return jsonify({"ok": True, "job": job})
 
 
+@app.post("/api/projects/<slug>/retry_failed")
+def api_retry_failed(slug):
+    """1.3.10: polish the failed chapters again (body: chapters = [numbers], or none = all failed)."""
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    try:
+        job = P.retry_failed(slug, d.get("chapters"))
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "job": job})
+
+
 @app.post("/api/projects/<slug>/stop")
 def api_stop(slug):
     return jsonify({"ok": True, "job": P.stop_job()})
@@ -243,7 +257,7 @@ def api_review_start(slug):
     _proj_or_404(slug)
     d = request.get_json(silent=True) or {}
     try:
-        return jsonify(dict(GR.start(slug, d.get("model"), retry_skipped=bool(d.get("retry_skipped"))), ok=True))
+        return jsonify(dict(GR.start(slug, d.get("model"), retry_skipped=bool(d.get("retry_skipped")), keys=d.get("keys")), ok=True))
     except (RuntimeError, ValueError) as e:
         return err(e, 409)
 

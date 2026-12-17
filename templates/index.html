@@ -224,11 +224,16 @@ html.tv #dispCtl label { color:#f5f5f5; }
 </div>
 <div id="chapters-page" class="page on">
   <div class="list">
-    <div class="head">
+    <div class="head" style="gap:4px">
+      <button id="chTabAll" class="primary" type="button">All</button>
+      <button id="chTabFailed" type="button" title="Only chapters that failed, with the error and a retry button">Failed (<span id="chFailedN">0</span>)</button>
+    </div>
+    <div class="head" id="chFilterRow">
       <select id="filter"><option value="all">all</option><option value="done">done</option><option value="pending">pending</option><option value="error">error</option></select>
       <input id="search" placeholder="Search titles">
     </div>
     <div id="chlist"></div>
+    <div id="chfailed" style="display:none;overflow:auto;flex:1"></div>
   </div>
   <div class="viewer">
     <div class="head">
@@ -278,6 +283,10 @@ html.tv #dispCtl label { color:#f5f5f5; }
     </div>
     <div id="grHint" class="muted"></div>
     <div id="grProg" class="muted" style="margin:6px 0"></div>
+    <div class="row" style="gap:4px;margin-top:6px">
+      <button id="grTabAll" class="primary" type="button">All suggestions</button>
+      <button id="grTabSkipped" type="button" title="Only entries that were skipped (failed or timed out)">Skipped (<span id="grSkippedN">0</span>)</button>
+    </div>
     <div id="grSkipped"></div>
     <div id="grProps"></div>
   </div>
@@ -386,6 +395,46 @@ function refresh(full) {
     renderList(); renderJob(p.job); renderExports(p.exports || []);
   }).catch(function (e) { banner(e.message); });
 }
+/* 1.3.10: "Failed" tab of the chapter list: only chapters with status error, with the error text and retry buttons */
+var CHF = { failed: false, sig: null };
+function failedChapters() { return (S.proj && S.proj.chapters || []).filter(function (c) { return c.status === "error"; }); }
+function renderFailed() {
+  var f = failedChapters();
+  $("chFailedN").textContent = f.length;
+  if (!CHF.failed) return;
+  var running = !!(S.proj && S.proj.job && S.proj.job.running);
+  var sig = f.map(function (c) { return c.num + "|" + (c.error || ""); }).join("\n") + "#" + running + "#" + S.sel;
+  if (sig === CHF.sig) return;
+  CHF.sig = sig;
+  var h = "<div style='padding:6px'><button id='chRetryAll' class='primary'" + (f.length && !running ? "" : " disabled") + ">Retry failed (" + f.length + ")</button>" +
+    (running ? " <span class='muted'>A job is running; retry when it has stopped.</span>" : "") + "</div>";
+  if (!f.length) h += "<div class='ch muted'>No failed chapters.</div>";
+  f.forEach(function (c) {
+    h += "<div class='chf' style='padding:6px 8px;border-top:1px solid var(--line)'><div><b>" + c.num + "</b> " + esc(c.polished_title || c.title || "") +
+      " <button class='chRetry1' data-n='" + c.num + "'" + (running ? " disabled" : "") + ">Retry</button> <button class='chOpen1' data-n='" + c.num + "'>Open</button></div>" +
+      "<div class='muted' style='font-size:12px;white-space:pre-wrap'>" + esc(c.error || "(no error text saved)") + "</div></div>";
+  });
+  $("chfailed").innerHTML = h;
+  var all = $("chRetryAll");
+  if (all) all.onclick = function () { retryFailed(null); };
+  [].forEach.call(document.querySelectorAll(".chRetry1"), function (b) { b.onclick = function () { retryFailed([+b.dataset.n]); }; });
+  [].forEach.call(document.querySelectorAll(".chOpen1"), function (b) { b.onclick = function () { showChapter(+b.dataset.n); }; });
+}
+function retryFailed(nums) {
+  if (!S.slug) return;
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/retry_failed", { chapters: nums || undefined, settings: settingsFromUI() })
+    .then(function () { CHF.sig = null; banner(nums ? "Retrying chapter " + nums[0] + "." : "Retrying the failed chapters.", "info"); refresh(false); })
+    .catch(function (e) { banner(e.message); });
+}
+function setChapterTab(failed) {
+  CHF.failed = failed; CHF.sig = null;
+  $("chlist").style.display = failed ? "none" : "";
+  $("chfailed").style.display = failed ? "" : "none";
+  $("chFilterRow").style.display = failed ? "none" : "";
+  $("chTabAll").classList.toggle("primary", !failed);
+  $("chTabFailed").classList.toggle("primary", failed);
+  if (failed) renderFailed(); else renderList();
+}
 function renderList() {
   var box = $("chlist");
   if (!S.proj) { box.innerHTML = "<div class='ch muted'>No project loaded.</div>"; return; }
@@ -399,6 +448,7 @@ function renderList() {
     html.push("<div class='ch" + (S.sel === c.num ? " sel" : "") + "' data-n='" + c.num + "' title='" + esc(c.error || "") + "'><span class='n'>" + c.num + "</span><span class='dot " + esc(st) + "'></span><span class='t'>" + esc(t) + "</span></div>");
   });
   box.innerHTML = html.join("") || "<div class='ch muted'>Nothing here.</div>";
+  renderFailed();
 }
 function renderJob(j) {
   var p = S.proj, c = (p && p.counts) || {};
@@ -525,6 +575,8 @@ $("btnStart").onclick = function () {
 $("btnStop").onclick = function () { api("POST", "/api/projects/" + encodeURIComponent(S.slug || "x") + "/stop", {}).then(function () { refresh(false); }); };
 $("filter").onchange = renderList;
 $("search").oninput = renderList;
+$("chTabAll").onclick = function () { setChapterTab(false); };
+$("chTabFailed").onclick = function () { setChapterTab(true); };
 $("chlist").onclick = function (ev) { var d = ev.target.closest(".ch"); if (d && d.dataset.n) showChapter(parseInt(d.dataset.n, 10)); };
 $("pol").oninput = function () { S.dirty = true; };
 $("vptitle").oninput = function () { S.dirty = true; };
@@ -830,14 +882,26 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     if (j.skipped_total) t += " " + j.skipped_total + " skipped (the model refused or gave an unreadable answer; those entries are unchanged).";
     if (j.last_error && j.slug === slug()) t += " Last error: " + j.last_error;
     $("grProg").textContent = t;
+    /* 1.3.10: "Skipped" tab: only skipped entries, with reason, Retry all and per-entry Retry */
     var sk = j.skipped_list || [];
-    $("grRetrySkipped").style.display = (sk.length && !run) ? "" : "none";
-    var skSig = sk.map(function (x) { return x.key + x.reason; }).join("|");
+    $("grSkippedN").textContent = sk.length;
+    $("grRetrySkipped").style.display = "none";
+    var skSig = sk.map(function (x) { return x.key + x.reason; }).join("|") + "#" + run + "#" + !!GR.tabSkipped;
     if (skSig !== GR.skSig) {
       GR.skSig = skSig;
-      $("grSkipped").innerHTML = sk.length ? "<details style='margin-top:6px'><summary>Skipped entries (" + sk.length + "): the model gave no usable answer, the entry timed out or failed. They are unchanged. \"Retry skipped\" reviews them again.</summary><ul style='margin:4px 0'>" +
-        sk.map(function (x) { return "<li>" + esc(x.name) + " (ch. " + esc(x.first_ch || "?") + "): <span class='muted'>" + esc(x.reason) + "</span></li>"; }).join("") + "</ul></details>" : "";
+      GR.skips = sk;
+      if (!GR.tabSkipped) $("grSkipped").innerHTML = "";
+      else {
+        var h = "<p>" + sk.length + " skipped entr" + (sk.length === 1 ? "y" : "ies") + ": the model gave no usable answer, the entry timed out or failed. They are unchanged." +
+          (sk.length ? " <button id='grRetryAllSk'" + (run || GM.blocked ? " disabled" : "") + ">Retry all</button>" : "") + "</p>";
+        if (sk.length) h += "<table><thead><tr><th style='width:22%'>Entry</th><th style='width:60px'>Ch.</th><th>Reason</th><th style='width:80px'></th></tr></thead><tbody>" +
+          sk.map(function (x, i) { return "<tr><td>" + esc(x.name) + "</td><td>" + esc(x.first_ch || "") + "</td><td class='muted'>" + esc(x.reason) + "</td><td><button class='grRetry1' data-i='" + i + "'" + (run || GM.blocked ? " disabled" : "") + ">Retry</button></td></tr>"; }).join("") + "</tbody></table>";
+        $("grSkipped").innerHTML = h;
+        if ($("grRetryAllSk")) $("grRetryAllSk").onclick = function () { retrySkipped(null); };
+        [].forEach.call(document.querySelectorAll(".grRetry1"), function (b) { b.onclick = function () { retrySkipped([GR.skips[+b.dataset.i].key]); }; });
+      }
     }
+    $("grProps").style.display = GR.tabSkipped ? "none" : "";
     var props = j.proposals || [];
     var sig = props.map(function (p) { return p.key + p.action + p.new_name + p.gender; }).join("|") + "#" + (j.gender_dropped_total || 0);
     if (sig === GR.sig) return;
@@ -901,6 +965,18 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   $("grPullCancel").onclick = function () { api("POST", mbase() + "/pull/cancel", {}).then(function () { setTimeout(loadModelsGR, 800); }).catch(function (e) { banner(e.message); }); };
   $("grPullRetry").onclick = function () { api("POST", mbase() + "/pull", { model: (GM.st && GM.st.default_model) || "qwen3:8b" }).then(function () { loadModelsGR(); }).catch(function (e) { banner(e.message); }); };
   $("grStop").onclick = function () { api("POST", base() + "/stop", {}).then(function (j) { render(j); refreshGR(); banner("Stopping: the current entry is cancelled now. Start goes on where it stopped.", "info"); }).catch(function (e) { banner(e.message); }); };
+  function retrySkipped(keys) {
+    api("POST", base() + "/start", { model: $("grModel").value, retry_skipped: true, keys: keys || undefined }).then(function (j) { GR.sig = null; GR.skSig = null; render(j); refreshGR(); })
+      .catch(function (e) { banner(e.message); });
+  }
+  function setGrTab(sk) {
+    GR.tabSkipped = sk; GR.skSig = null;
+    $("grTabAll").classList.toggle("primary", !sk);
+    $("grTabSkipped").classList.toggle("primary", sk);
+    refreshGR();
+  }
+  $("grTabAll").onclick = function () { setGrTab(false); };
+  $("grTabSkipped").onclick = function () { setGrTab(true); };
   $("grRetrySkipped").onclick = function () {
     api("POST", base() + "/start", { model: $("grModel").value, retry_skipped: true }).then(function (j) { GR.sig = null; render(j); refreshGR(); }).catch(function (e) { banner(e.message); });
   };

@@ -559,7 +559,7 @@ def status(slug):
     return out
 
 
-def start(slug, model=None, retry_skipped=False):
+def start(slug, model=None, retry_skipped=False, keys=None):
     global _THREAD
     with P._LOCK:
         if REVIEW.get("running"):
@@ -578,7 +578,8 @@ def start(slug, model=None, retry_skipped=False):
         if retry_skipped:
             st = load_state(slug)
             n = 0
-            for k in [k for k, r in st["reviewed"].items() if r.get("action") == "skipped"]:
+            want = {P._key(k) for k in keys} if keys else None      # 1.3.10: retry only these skipped entries
+            for k in [k for k, r in st["reviewed"].items() if r.get("action") == "skipped" and (want is None or k in want)]:
                 del st["reviewed"][k]
                 n += 1
             P.write_json(state_path(slug), st)

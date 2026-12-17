@@ -905,7 +905,7 @@ def _set(**kw):
         JOB.update(kw)
 
 
-def start_job(slug, start_ch=None, end_ch=None, force=False):
+def start_job(slug, start_ch=None, end_ch=None, force=False, only=None):
     global _THREAD
     with _LOCK:
         if JOB.get("running"):
@@ -925,7 +925,16 @@ def start_job(slug, start_ch=None, end_ch=None, force=False):
         b = min(int(end_ch or last), last)
         if a > b:
             raise ValueError("empty chapter range")
-        todo = [c["num"] for c in proj["chapters"] if a <= int(c["num"]) <= b and (force or c.get("status") != "done")]
+        if only is not None:
+            # 1.3.10: retry failed chapters: polish exactly these chapters and nothing between them
+            want = {int(n) for n in only}
+            todo = [c["num"] for c in proj["chapters"] if int(c["num"]) in want]
+            if not todo:
+                raise ValueError("no chapters to retry")
+            a, b = min(todo), max(todo)
+            force = True
+        else:
+            todo = [c["num"] for c in proj["chapters"] if a <= int(c["num"]) <= b and (force or c.get("status") != "done")]
         _STOP.clear()
         JOB.update({"running": True, "slug": slug, "state": "running", "current_ch": None, "current_part": "", "done_in_run": 0,
                     "total_in_run": len(todo), "errors_in_run": 0, "avg_sec_per_ch": None, "eta_sec": None, "last_error": "",
@@ -969,6 +978,22 @@ def reset_working_chapters(reason=""):
     if n:
         log_event("%d chapter(s) left 'working' set back to 'pending'%s" % (n, (" (%s)" % reason) if reason else ""))
     return n
+
+
+def retry_failed(slug, nums=None):
+    """1.3.10: polish failed chapters again: the given chapter numbers (only those that are failed), or all failed ones.
+    Only those chapters are polished; chapters between them are not touched."""
+    proj = load_project(slug)
+    if not proj:
+        raise KeyError(slug)
+    failed = [int(c["num"]) for c in proj.get("chapters", []) if c.get("status") == "error"]
+    if nums:
+        want = {int(n) for n in nums}
+        failed = [n for n in failed if n in want]
+    if not failed:
+        raise ValueError("no failed chapters to retry")
+    log_event("retry failed chapters of %s: %s" % (slug, ", ".join(str(n) for n in failed[:50])))
+    return start_job(slug, only=failed)
 
 
 def stop_job():

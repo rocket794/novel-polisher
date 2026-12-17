@@ -355,6 +355,39 @@ def _gender_note(c, chapter, prompts):
     return fill(_gt_text(prompts, key), vals).strip()
 
 
+# 1.4.1: character names stay as written. On mum's PC the auto glossary had 232 terms whose source is a character's
+# name with another target ("<name> -> Ninth Brother", "<nickname> -> <full name>"), because the extraction prompt asks
+# for natural English renderings of terms and never said names are not terms; the polish prompt then rewrote the names.
+# Code keeps such automatic terms out of the glossary and out of the polish prompt (the user's own terms are kept).
+
+def name_letters(s):
+    """Only the letters and digits, lower case: spacing, hyphens, apostrophes and case do not count."""
+    return re.sub(r"[\W_]+", "", str(s or "").lower())
+
+
+def character_names(gl):
+    """Letters-only forms of every character name and alias in the glossary."""
+    out = set()
+    for c in (gl or {}).get("characters", []) or []:
+        if not isinstance(c, dict):
+            continue
+        al = list(c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []
+        for n in [c.get("name")] + al:
+            k = name_letters(n)
+            if len(k) >= 2:
+                out.add(k)
+    return out
+
+
+def term_renames_character(t, names):
+    """True when an automatic term maps a character's name to something else (a title, kinship word, nickname or another
+    name). A pure spacing/case fix of the same name is allowed."""
+    if not isinstance(t, dict) or not t.get("auto"):
+        return False
+    src, tgt = name_letters(t.get("source")), name_letters(t.get("target"))
+    return bool(tgt) and src != tgt and src in names
+
+
 def glossary_summary(gl, settings, chapter=None, prompts=None, rule=True):
     """Glossary lines for a prompt. chapter = the chapter being polished: characters whose gender changes get the
     pronouns valid for THAT chapter (an early chapter keeps the old gender). chapter=None gives the latest state."""
@@ -363,7 +396,8 @@ def glossary_summary(gl, settings, chapter=None, prompts=None, rule=True):
     order = lambda c: (0 if not c.get("auto") else 1, -int(c.get("seen", 1) or 1))
     corder = lambda c: (0 if c.get("gender_changes") else 1,) + order(c)
     chars = sorted(gl.get("characters", []), key=corder)[:maxc]
-    terms = sorted(gl.get("terms", []), key=order)[:maxt]
+    names = character_names(gl)       # 1.4.1: automatic terms that rename a character are left out of the prompt
+    terms = sorted([t for t in gl.get("terms", []) if not term_renames_character(t, names)], key=order)[:maxt]
     lines, changing = [], False
     for c in chars:
         bits = [(c.get("name") or "").strip()]
@@ -526,6 +560,8 @@ def merge_glossary(gl, found, chapter_num, text=None):
         by_name[k] = e
         added += 1
     by_src = {_key(t.get("source")): t for t in gl.setdefault("terms", [])}
+    names = character_names(gl)          # 1.4.1: after the characters above, so this chapter's new names count too
+    renamed = []
     for t in (found or {}).get("terms", []) or []:
         if not isinstance(t, dict):
             continue
@@ -538,12 +574,20 @@ def merge_glossary(gl, found, chapter_num, text=None):
             continue
         e = {"source": src, "target": str(t.get("target") or "").strip()[:120], "notes": str(t.get("notes") or "").strip()[:200],
              "auto": True, "first_ch": chapter_num, "seen": 1}
+        if term_renames_character(e, names):
+            renamed.append("%s -> %s" % (src, e["target"]))   # a character name is not a term; not added
+            continue
         gl["terms"].append(e)
         by_src[k] = e
         added += 1
     if rejected:
         try:
             print("auto-glossary ch %s: not added as characters: %s" % (chapter_num, "; ".join(rejected)), flush=True)
+        except Exception:
+            pass
+    if renamed:
+        try:
+            print("auto-glossary ch %s: terms not added (they would rename a character): %s" % (chapter_num, "; ".join(renamed)), flush=True)
         except Exception:
             pass
     return added

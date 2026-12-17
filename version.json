@@ -1,15 +1,11 @@
 {
-  "version": "1.4.0",
-  "tag": "v1.4.0",
+  "version": "1.4.1",
+  "tag": "v1.4.1",
   "released": "2026-12-17",
   "notes": [
-    "New \"Update\" button in the top bar, always there. It is grey normally and turns blue and gently pulses when a new version is ready. Click it to see your version, the newest version and what is new, to check right now, to choose how often the app checks (every hour, every 3 hours, once a day or never), and to update.",
-    "The app now also checks for updates when the page opens (at most once every 10 minutes), so a new version shows up quickly.",
-    "Export tab: new \"Export audiobook\". It makes .m4b audiobook files with the Listen voice, speed, pause and name pronunciations, with a chapter mark for every chapter, the book title and the cover. Long books are split into files of 100 chapters (you can change that). It runs in the background, you can stop it and start again later, and \"Open folder\" shows the files. The first time it downloads a helper program (ffmpeg, about 104 MB, checked).",
-    "New audiobook player: the \"Player\" button (or the tray icon menu) opens a small player window with the book's chapters, play/pause, speed, back and forward 30 seconds, previous/next chapter and volume. It remembers where you stopped in every book and goes on to the next file by itself.",
-    "\"Listen on phone\" in the player: play the audiobooks on your phone over the home Wi-Fi. Open the address shown (or scan the code) and type the PIN. The phone and the PC remember the same place.",
-    "Listen tab and Export audiobook: new setting per book, \"Read the original text (no polishing)\". When it is on, every chapter is read from the original text, polished or not. When it is off, only polished chapters are read as before, and Export audiobook can also use the original text for the chapters that are not polished yet. Name pronunciations still apply.",
-    "Only in the Listen version: Export audiobook and the Listen tab need the voice. The player works in both versions."
+    "Review glossary no longer gives names a makeover. The model is now told to keep nicknames, short names and title forms (like Miss X, Brother X, Mrs. X, Steward X) as they are, and to rename only when the same name is written wrongly (a typo, or a name split or joined in the wrong place).",
+    "The program checks every rename suggestion itself. A name that only changes spacing, hyphens or capitals is a normal rename. A rename into another character that is already in the glossary now shows as \"merge with X?\" in its own group, and \"Tick all\" never ticks those, so different people are never merged by accident. A rename into someone the notes call a relative (for example \"X's younger brother\") is dropped and the entry is kept. This also applies to suggestions from a review you already ran.",
+    "Glossary: automatic terms that would turn a character's name into a title, a nickname or another name (like a name changed to \"Ninth Brother\") are no longer added, and the ones already in the glossary are no longer sent to the model when polishing. Terms you made yourself are kept. The glossary prompt now also says character names are never terms."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",

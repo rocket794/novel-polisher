@@ -8,6 +8,7 @@ resumes where it stopped. An entry is reviewed again only when its name, gender,
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -54,14 +55,26 @@ REVIEW_DEFAULTS = {
         "Choose exactly one action:\n"
         "- keep: a real personal name, or a title/kinship word together with a personal name (\"Mrs. Gao\", "
         "\"Uncle Zhuang\", \"Sister-in-law Tian\", \"Lin Lingran\"), and the gender is right or unknown.\n"
-        "- rename: a real named character, but the entry is written wrongly (typo, wrong word order, extra words around "
-        "the name, a broken translation of the name). Give the correct name in new_name, as the novel writes it.\n"
+        "- rename: ONLY when this entry is the same name written wrongly: a clear typo, or a split, spacing or hyphen "
+        "error in the same name (\"Ou Yangfeng\" -> \"Ouyang Feng\"). Give the corrected name in new_name, as the novel "
+        "writes it.\n"
         "- remove: NOT a named character: a label (\"Woman A\", \"Guest B\", \"Thug 2\"), a title or role on its own "
         "(\"Her Majesty\", \"Teacher\", \"Third Brother\", \"the old man\"), a description (\"golden monkey\"), a group, "
         "place, building, sect, item, skill, plant or time period, or a word that is ordinary English (\"Life\", "
         "\"House\", \"Water\").\n"
         "- fix_gender: a real named character whose gender or pronouns are wrong according to the notes and the text. "
         "Give gender (male, female, nonbinary or unknown) and pronouns (he/him, she/her, they/them).\n"
+        "Name rules (1.4.1):\n"
+        "- Aliases, nicknames, pet names, short names and title forms are names in their own right: KEEP them as they "
+        "are (\"Ah Lin\", \"Lin'er\", \"Miss Zhao\", \"Brother Wu\", \"Mrs. Gao\", \"Steward Li\"). Never rename one to the "
+        "character's full name, even when the notes say \"alias of X\"; the novel uses that form, and the polisher "
+        "needs it as written.\n"
+        "- Never rename an entry to a different person just because the notes or the text mention that person "
+        "(a relative, companion, master, servant, someone the character supports, follows or meets). Names that share "
+        "a surname or a syllable are usually different people (\"Zhao Le\" is not \"Zhao Lezheng\", \"Lin Ding\" is not "
+        "\"Lin Lingran\"), and \"Mr. X\" and \"Mrs. X\" are two people.\n"
+        "- Never move, drop or add a title (\"Steward Li\" stays \"Steward Li\", not \"Li Steward\" or \"Li\").\n"
+        "- If you are not sure it is the same name written wrongly, choose keep.\n"
         "Gender rules (for fix_gender, or a gender given with rename):\n"
         "- Translation slips: these novels are machine-translated, and a single \"Sister X\", \"Miss X\", \"her\" or "
         "\"Brother X\", \"his\" next to a name is often a translation mistake. One word is never enough; suggest a "
@@ -416,6 +429,100 @@ def _normalize(obj, c):
             "pronouns": pron if act in ("rename", "fix_gender") else "", "reason": str(obj.get("reason") or "").strip()[:240]}
 
 
+# ---------------------------------------------------------------- 1.4.1: rename check by the program
+# Root cause of the 1.4.0 "name makeover" on mum's PC: the model renamed aliases, nicknames and title forms to the full
+# name in the notes ("alias of X"), and renamed people to a relative or companion named in the notes; apply() then merged
+# every such rename into the existing entry and deleted the old one. The program now decides what a rename is:
+#   spacing  - the same letters apart from spaces, hyphens, apostrophes and case: a normal rename
+#   merge    - the new name is another existing character (name or alias): shown as "merge with X?", never ticked by "Tick all"
+#   rename   - a new spelling that no entry has yet: a normal rename
+# and turns it into keep when the notes say the entry is a relative of the new name, or when only the word order changed
+# (a title moved: "Steward Li" -> "Li Steward").
+
+_REL_WORD = (r"(?:(?:younger|older|elder|eldest|big|little|first|second|third|fourth|fifth|half|step|twin|adoptive|foster)[\s-]+)?"
+             r"(?:brother|sister|father|mother|dad|daddy|mom|mum|mama|papa|wife|husband|son|daughter|cousin|uncle|aunt|auntie|"
+             r"grandfather|grandmother|grandpa|grandma|grandson|granddaughter|nephew|niece|sibling|twin|parent|child|"
+             r"fiance|fiancee|concubine|stepson|stepdaughter)(?:[\s-]+in[\s-]+law)?")
+
+
+def letters(s):
+    """Only the letters and digits of a name, lower case ("He Lian-rongjiu" == "helianrongjiu")."""
+    return re.sub(r"[\W_]+", "", str(s or "").lower())
+
+
+def _name_rx(name):
+    parts = [re.escape(x) for x in re.split(r"[\s-]+", str(name or "").strip()) if x]
+    return r"[\s-]*".join(parts) if parts else None
+
+
+def is_relative_of(notes, name):
+    """True when the notes call this entry a relative of name: "Name's younger brother", "brother of Name",
+    "Name's sister-in-law", "wife to Name"."""
+    t = str(notes or "")
+    n = _name_rx(name)
+    if not t or not n:
+        return False
+    pats = (r"(?<![\w])" + n + r"\s*['\u2019]s?\s+(?:[\w-]+\s+){0,2}?" + _REL_WORD + r"\b",
+            r"\b" + _REL_WORD + r"\s+(?:of|to)\s+(?:the\s+)?" + n + r"(?![\w])")
+    return any(re.search(x, t, re.I) for x in pats)
+
+
+def name_index(chars):
+    """Lookup for rename checks: name key, alias key and letters-only name -> entry."""
+    idx = {}
+    for c in chars or []:
+        if not isinstance(c, dict) or not str(c.get("name") or "").strip():
+            continue
+        idx.setdefault(("n", P._key(c.get("name"))), c)
+        idx.setdefault(("l", letters(c.get("name"))), c)
+        for a in (c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []:
+            if str(a or "").strip():
+                idx.setdefault(("a", P._key(a)), c)
+                idx.setdefault(("l", letters(a)), c)
+    return idx
+
+
+def find_other(idx, new_name, c):
+    """The existing entry (not c) that new_name already names, by name, alias or letters-only spelling, or None."""
+    for kind, k in (("n", P._key(new_name)), ("a", P._key(new_name)), ("l", letters(new_name))):
+        o = idx.get((kind, k))
+        if o is not None and o is not c:
+            return o
+    return None
+
+
+def check_rename(r, c, idx):
+    """Classify (or overrule) a rename suggestion; returns a new dict, r itself is not changed. Other actions pass."""
+    if not isinstance(r, dict) or r.get("action") != "rename" or not isinstance(c, dict):
+        return r
+    out = {k: v for k, v in r.items() if k not in ("kind", "merge_with")}
+    old, new = str(c.get("name") or ""), str(r.get("new_name") or "")
+    why = ""
+    if letters(new) == letters(old):
+        out["kind"] = "spacing"
+        return out
+    if sorted(letters(w) for w in P._key(old).split()) == sorted(letters(w) for w in P._key(new).split()):
+        why = "only the word order would change (a title moved)"
+    elif is_relative_of(c.get("notes"), new):
+        why = "the notes say this is a relative of %s, a different person" % new
+    if why:
+        g = r.get("gender") or ""
+        gender_change = bool(g) and g != P._norm_gender(c.get("gender"))
+        out.update({"action": "fix_gender" if gender_change else "keep", "new_name": "",
+                    "model_new_name": new, "guard": why,
+                    "reason": ("Kept by the program: %s. (The model suggested renaming to %s: %s)" % (why, new, r.get("reason") or ""))[:400]})
+        if not gender_change:
+            out["gender"], out["pronouns"] = "", ""
+        return out
+    other = find_other(idx, new, c)
+    if other is not None:
+        out["kind"] = "merge"
+        out["merge_with"] = other.get("name") or new
+    else:
+        out["kind"] = "rename"
+    return out
+
+
 def review_chat(settings, system, user, model, think, num_predict=REVIEW_NUM_PREDICT):
     """One review call, streamed, so Stop can close it and the total time is limited to REVIEW_TIMEOUT."""
     url = (settings.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
@@ -525,6 +632,7 @@ def status(slug):
     if slug:
         gl = P.load_glossary(slug)
         by = {P._key(c.get("name")): c for c in gl.get("characters", [])}
+        idx = name_index(gl.get("characters", []))
         if not (REVIEW.get("running") and REVIEW.get("slug") == slug):
             try:
                 if _regate_old(slug, st, by):
@@ -537,6 +645,7 @@ def status(slug):
         for k, r in st.get("reviewed", {}).items():
             c = by.get(k)
             if c and r.get("snapshot") == _snap(c):
+                r = check_rename(r, c, idx)     # 1.4.1: also results saved by 1.4.0 (shown, not rewritten in the file)
                 if c.get("auto"):
                     reviewed_now += 1
                 if r.get("action") == "skipped":
@@ -644,6 +753,7 @@ def _worker(slug, model):
                 st["models_used"].append(st["model"])
         st["model"] = model
         gl = P.load_glossary(slug)
+        idx = name_index(gl.get("characters", []))     # 1.4.1: rename check
         todo = []
         for c in gl.get("characters", []):
             k = P._key(c.get("name"))
@@ -664,6 +774,7 @@ def _worker(slug, model):
             t_entry = time.time()
             try:
                 res = review_one(settings, prompts, model, think_use, book_title, slug, c)
+                res = check_rename(res, c, idx)      # 1.4.1: the program decides spacing fix / merge / keep
                 fails = 0
             except ReviewCancelled:
                 break
@@ -762,14 +873,22 @@ def apply(slug, keys):
             if not r or not c or id(c) in drop or r.get("snapshot") != _snap(c):
                 n["skipped"] += 1
                 continue
+            # 1.4.1: the rename check runs again on the glossary as it is now (earlier applies in this batch included),
+            # so a relative or a moved title is never renamed, and a merge goes into the entry that has that name or alias
+            r = check_rename(r, c, name_index([x for x in chars if id(x) not in drop]))
             act = r.get("action")
+            if act == "keep":
+                n["skipped"] += 1
+                continue
             if act == "remove":
                 drop.add(id(c))
                 n["remove"] += 1
             elif act == "rename":
                 nk = P._key(r.get("new_name"))
-                other = by.get(nk)
-                if other is not None and other is not c:
+                other = by.get(P._key(r.get("merge_with"))) if r.get("kind") == "merge" else None
+                if other is None or other is c or id(other) in drop:
+                    other = by.get(nk)
+                if other is not None and other is not c and id(other) not in drop:
                     _keep_alias(other, c)
                     other["seen"] = int(other.get("seen", 1) or 1) + int(c.get("seen", 1) or 1)
                     if c.get("first_ch") and (not other.get("first_ch") or int(c["first_ch"]) < int(other["first_ch"])):

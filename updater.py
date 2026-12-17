@@ -335,6 +335,39 @@ def current_version():
     return v or "0.0.0"
 
 
+def app_mutex_exists(port):
+    """True while the running app holds its single-instance mutex (desktop_entry._claim_single_instance)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenMutexW.restype = ctypes.c_void_p
+        k32.OpenMutexW.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_wchar_p]
+        h = k32.OpenMutexW(0x00100000, False, "Local\\NovelPolisher-%d" % port)    # SYNCHRONIZE
+        if h:
+            k32.CloseHandle(ctypes.c_void_p(h))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def wait_for_app_exit(port, timeout=90):
+    """1.3.7: the update button starts this launcher and then closes the app. Wait until the app is really gone
+    (port closed and mutex released), so the files / NovelPolisher.exe are no longer in use."""
+    log("Update started from the app - waiting for Novel Polisher to close ...")
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if not port_in_use(port) and not app_mutex_exists(port):
+            time.sleep(1.5)          # let Windows release the program files
+            log("Novel Polisher has closed.")
+            return True
+        time.sleep(0.5)
+    log("Novel Polisher did not close within %d seconds - continuing anyway." % timeout)
+    return False
+
+
 def port_in_use(port):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
@@ -1608,7 +1641,7 @@ def run_flow(args, settings, mode, port):
     tags = guarded("ollama", lambda: step_ollama(cfg["url"]))
     guarded("model", lambda: step_model(settings, cfg, tags))
     guarded("voice", lambda: step_voice(mode, settings))
-    if settings["mode"] == "off":
+    if settings["mode"] == "off" and not (getattr(args, "from_app", False) and getattr(args, "install", False)):
         step("update", "skip", "Update check is off (update_settings.json).")
     else:
         try:
@@ -1725,7 +1758,10 @@ def check_and_update(args, settings):
         log("  - " + line)
     if args.check:
         return
-    if not args.dry_run and settings["mode"] == "ask" and not ask_user(new, cur, notes):
+    from_app = bool(getattr(args, "from_app", False) and getattr(args, "install", False))
+    if from_app and not args.dry_run and settings["mode"] != "auto":
+        log("Installing version %s: started with the update button in the app (update_settings.json stays '%s')." % (new, settings["mode"]))
+    elif not args.dry_run and settings["mode"] == "ask" and not ask_user(new, cur, notes):
         log("Update skipped. Starting the version you have.")
         U("skip", "Update to %s skipped - starting the version you have (%s)." % (new, cur), lines=notes)
         return
@@ -1782,6 +1818,11 @@ def main():
     ap.add_argument("--check", action="store_true", help="only check for a newer version")
     ap.add_argument("--console", action="store_true", help="no setup page: only update and start, in this window (old behaviour)")
     ap.add_argument("--dir", metavar="FOLDER", help="the Novel Polisher folder to update (default: this program's folder)")
+    # 1.3.7: started by the update button inside the app
+    ap.add_argument("--from-app", action="store_true",
+                    help="started by the update button in the app: wait until the app has closed, then update and start it again")
+    ap.add_argument("--install", action="store_true",
+                    help="with --from-app: install the update without asking (the click in the app is the answer), this run only")
     guard_streams()     # windowed Updater.exe: stdout/stderr/stdin can be None
     args = ap.parse_args()
     if args.dir:
@@ -1803,7 +1844,9 @@ def main():
     cleanup_old_updater()
     settings = load_settings()
     port = int(os.environ.get("POLISHER_PORT", "5050") or 5050)
-    if port_in_use(port) and not (args.dry_run or args.check):
+    if args.from_app and not (args.dry_run or args.check):
+        wait_for_app_exit(port)
+    elif port_in_use(port) and not (args.dry_run or args.check):
         log("Novel Polisher already seems to be open (port %d is in use), so nothing is updated or started now." % port)
         try:
             webbrowser.open("http://127.0.0.1:%d" % port)
@@ -1823,7 +1866,7 @@ def main():
     else:
         ensure_console()        # windowed Updater.exe started with --console / --check / --dry-run ...
     log_size = LOG_PATH.stat().st_size if LOG_PATH.is_file() else 0   # to see later whether an update ran
-    if settings["mode"] == "off" and not (args.dry_run or args.check or args.from_zip):
+    if settings["mode"] == "off" and not (args.dry_run or args.check or args.from_zip or (args.from_app and args.install)):
         log("Update check is off (update_settings.json).")
     else:
         try:

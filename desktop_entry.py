@@ -421,12 +421,38 @@ class _WinTray:
         ctypes.windll.shell32.Shell_NotifyIconW(2, ctypes.byref(nid))            # NIM_DELETE
 
 
+_TRAY = {"tray": None, "stop": None}
+
+
+def request_quit(reason=""):
+    """1.3.7: quit Novel Polisher cleanly from inside the app (the update button), the same way as tray "Quit":
+    the tray icon is removed, the server stops and the process ends. Safe to call from a web request thread."""
+    _say("Quit requested%s." % ((": " + reason) if reason else ""))
+    tray = _TRAY.get("tray")
+    if tray is not None and getattr(tray, "hwnd", None):
+        try:
+            ctypes.windll.user32.PostMessageW(tray.hwnd, 0x0010, 0, 0)      # WM_CLOSE: ends the tray loop
+            return True
+        except Exception:
+            _say("Could not close the tray window:\n" + traceback.format_exc())
+    stop = _TRAY.get("stop")
+    if stop:
+        try:
+            stop()
+        except Exception:
+            pass
+    threading.Timer(0.5, lambda: os._exit(0)).start()
+    return True
+
+
 def _run_tray(url, stop_server):
     """Show the tray icon until "Quit" is chosen. Returns False if the tray could not be started."""
+    _TRAY["stop"] = stop_server
     if os.name != "nt":
         return False
     try:
         tray = _WinTray(url)
+        _TRAY["tray"] = tray
         tray.run()
     except Exception:
         _say("Tray icon failed:\n" + traceback.format_exc())
@@ -520,6 +546,11 @@ def main():
 
     srv_thread = threading.Thread(target=server.serve_forever, name="polisher-server", daemon=True)
     srv_thread.start()
+    try:
+        import update_check
+        update_check.start_background()      # 1.3.7: update indicator in the top bar
+    except Exception:
+        _say("Update check could not start:\n" + traceback.format_exc())
     _say("Novel Polisher is running at %s. It shows an icon by the clock; right-click it to open or quit." % url)
 
     background = FROZEN or os.environ.get("POLISHER_BACKGROUND") == "1" or sys.stdout is None or \

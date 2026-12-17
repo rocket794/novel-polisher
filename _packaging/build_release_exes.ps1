@@ -28,6 +28,10 @@ if ($LASTEXITCODE -ne 0) { throw "git archive $Tag failed" }
 Expand-Archive -Path $tmpZip -DestinationPath $SrcL -Force
 Remove-Item $tmpZip
 Copy-Item (Join-Path $SrcL "_packaging\build_src\portable_entry.py") $SrcL -Force
+# 1.3.7: every <script> in templates\index.html must be closed properly and pass node --check (1.3.6 shipped a broken closing tag)
+$CheckPy = if (Test-Path $VenvListen) { $VenvListen } else { $PlainPython }
+& $CheckPy (Join-Path $Repo "_packaging\check_html_scripts.py") (Join-Path $SrcL "templates\index.html") | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "script check failed for templates\index.html" }
 
 # 2. plain variant = the same sources without the Listen tab
 Copy-Item (Join-Path $SrcL "*") $SrcP -Recurse -Force

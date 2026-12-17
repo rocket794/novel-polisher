@@ -6,7 +6,14 @@ Runs as a background thread like the polish job (only one of the two at a time).
 entries in projects/<slug>/glossary_review.json, so Stop, a restart of the app or a crash loses almost nothing and Start
 resumes where it stopped. An entry is reviewed again only when its name, gender, pronouns or notes changed since.
 """
+import json
+import os
+import shutil
+import subprocess
 import threading
+import urllib.parse
+import urllib.request
+from pathlib import Path
 import time
 
 import polisher as P
@@ -148,7 +155,8 @@ def review_one(settings, prompts, model, think, book_title, slug, c):
         if res:
             return res
         err = "unreadable answer: %s" % (content or "")[:160]
-    raise ValueError(err)
+    # 1.3.7: a refusal or garbled reply twice: the entry is marked "skipped" and left unchanged (not retried on resume)
+    return {"action": "skipped", "new_name": "", "gender": "", "pronouns": "", "reason": err}
 
 
 def status(slug):
@@ -161,18 +169,20 @@ def status(slug):
         by = {P._key(c.get("name")): c for c in gl.get("characters", [])}
         autos = [c for c in gl.get("characters", []) if c.get("auto")]
         applied = set(st.get("applied", []))
-        props, reviewed_now = [], 0
+        props, reviewed_now, skipped_now = [], 0, 0
         for k, r in st.get("reviewed", {}).items():
             c = by.get(k)
             if c and r.get("snapshot") == _snap(c):
                 if c.get("auto"):
                     reviewed_now += 1
-                if r.get("action") != "keep" and k not in applied:
+                if r.get("action") == "skipped":
+                    skipped_now += 1
+                elif r.get("action") != "keep" and k not in applied:
                     props.append(dict(r, key=k, first_ch=c.get("first_ch"), seen=c.get("seen"),
                                       cur_gender=c.get("gender", ""), cur_pronouns=c.get("pronouns", "")))
         props.sort(key=lambda p: (int(p.get("first_ch") or 0), p.get("name", "").lower()))
         out.update({"proposals": props, "auto_total": len(autos), "reviewed_total": reviewed_now,
-                    "saved_model": st.get("model", ""), "updated": st.get("updated")})
+                    "skipped_total": skipped_now, "saved_model": st.get("model", ""), "updated": st.get("updated")})
     return out
 
 
@@ -341,3 +351,228 @@ def apply(slug, keys):
         P.write_json(state_path(slug), st)
     n["backup"] = backup.name
     return n
+
+
+# ---------------------------------------------------------------- 1.3.7: review models and automatic download
+# The review works best with a thinking model. When Ollama has none, the default review model is downloaded through
+# Ollama's own API (POST /api/pull, streamed progress), so mum's PC gets one without using the command line.
+
+REVIEW_DEFAULT_MODEL = "qwen3:8b"
+OLLAMA_DOWNLOAD = "https://ollama.com/download"
+
+PULL = {"running": False, "model": "", "status": "", "done": 0, "total": 0, "error": "", "cancelled": False,
+        "finished": False, "started": None}
+_PULL_CANCEL = threading.Event()
+_PULL_RESP = {"r": None}
+_PULL_LOCK = threading.Lock()
+_SIZE_CACHE = {}
+
+
+def _url_for(slug):
+    proj = P.load_project(slug) if slug else None
+    s = (proj or {}).get("settings") or {}
+    return (str(s.get("ollama_url") or "").strip() or P.default_settings().get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
+
+
+def _tags(url, timeout=4):
+    """Installed models from /api/tags: list of dicts, or None when Ollama does not answer."""
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/tags", timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8-sig", "replace"))
+        return [m for m in (data.get("models") or []) if isinstance(m, dict)]
+    except Exception:
+        return None
+
+
+def find_ollama_exe():
+    """Same places as the launcher (updater.find_ollama_exe)."""
+    cands = []
+    la = os.environ.get("LOCALAPPDATA")
+    if la:
+        cands.append(Path(la) / "Programs" / "Ollama" / "ollama.exe")
+    for env in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(env):
+            cands.append(Path(os.environ[env]) / "Ollama" / "ollama.exe")
+    w = shutil.which("ollama")
+    if w:
+        cands.append(Path(w))
+    for c in cands:
+        try:
+            if c.is_file():
+                return c
+        except OSError:
+            pass
+    return None
+
+
+def _is_local(url):
+    host = urllib.parse.urlparse(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def start_ollama(slug=None):
+    url = _url_for(slug)
+    if _tags(url) is not None:
+        return {"started": False, "running": True}
+    if not _is_local(url):
+        raise RuntimeError("Ollama is on another computer (%s); start it there." % url)
+    exe = find_ollama_exe()
+    if not exe:
+        raise RuntimeError("Ollama is not installed on this PC.")
+    app_exe = exe.with_name("ollama app.exe")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    if app_exe.is_file():
+        subprocess.Popen([str(app_exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
+    else:
+        subprocess.Popen([str(exe), "serve"], cwd=str(exe.parent), creationflags=flags, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(40):
+        time.sleep(0.5)
+        if _tags(url) is not None:
+            return {"started": True, "running": True}
+    return {"started": True, "running": False}
+
+
+def _norm_model(n):
+    n = str(n or "").strip().lower()
+    return n if ":" in n.rsplit("/", 1)[-1] else n + ":latest"
+
+
+def _is_thinking(url, m):
+    caps = m.get("capabilities")
+    if isinstance(caps, list):
+        return "thinking" in [str(c).lower() for c in caps]
+    name = str(m.get("name") or m.get("model") or "")
+    return P.thinking_mode(url, name) is not None
+
+
+def model_size(name, timeout=8):
+    """Download size in bytes from the registry manifest (Ollama library or hf.co); None if unknown."""
+    if name in _SIZE_CACHE:
+        return _SIZE_CACHE[name]
+    try:
+        last = name.rsplit("/", 1)[-1]
+        repo, tag = name.rsplit(":", 1) if ":" in last else (name, "latest")
+        parts = repo.split("/")
+        if len(parts) == 1:
+            host, path = "registry.ollama.ai", "library/" + parts[0]
+        elif len(parts) == 2:
+            host, path = "registry.ollama.ai", repo
+        else:
+            host, path = parts[0], "/".join(parts[1:])
+        req = urllib.request.Request("https://%s/v2/%s/manifests/%s" % (host, path, tag),
+                                     headers={"Accept": "application/vnd.docker.distribution.manifest.v2+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read(2 * 1024 * 1024).decode("utf-8"))
+        total = sum(int(l.get("size", 0)) for l in data.get("layers", [])) + int((data.get("config") or {}).get("size", 0))
+        _SIZE_CACHE[name] = total or None
+    except Exception:
+        return None
+    return _SIZE_CACHE[name]
+
+
+def models_status(slug):
+    url = _url_for(slug)
+    tags = _tags(url)
+    out = {"ollama_url": url, "default_model": REVIEW_DEFAULT_MODEL, "download_url": OLLAMA_DOWNLOAD,
+           "pull": dict(PULL), "local": _is_local(url)}
+    if tags is None:
+        installed = find_ollama_exe() is not None if _is_local(url) else True
+        out.update({"ollama": "not_running" if installed else "not_installed", "models": [], "has_thinking": False,
+                    "default_installed": False})
+        return out
+    models = []
+    for m in tags:
+        name = str(m.get("name") or m.get("model") or "")
+        if not name:
+            continue
+        models.append({"name": name, "size": m.get("size", 0), "thinking": bool(_is_thinking(url, m)),
+                       "params": (m.get("details") or {}).get("parameter_size", "")})
+    models.sort(key=lambda x: (not x["thinking"], x["name"].lower()))
+    names = {_norm_model(x["name"]) for x in models}
+    out.update({"ollama": "running", "models": models, "has_thinking": any(x["thinking"] for x in models),
+                "default_installed": _norm_model(REVIEW_DEFAULT_MODEL) in names})
+    if not out["has_thinking"] and not PULL["running"]:
+        out["default_size"] = model_size(REVIEW_DEFAULT_MODEL)
+    return out
+
+
+def _pull_worker(url, model):
+    body = json.dumps({"model": model, "name": model, "stream": True}).encode("utf-8")
+    layers = {}
+    attempts = 0
+    try:
+        while True:
+            req = urllib.request.Request(url + "/api/pull", data=body, headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    _PULL_RESP["r"] = r
+                    for raw in r:
+                        if _PULL_CANCEL.is_set():
+                            return
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            msg = json.loads(raw.decode("utf-8"))
+                        except ValueError:
+                            continue
+                        if msg.get("error"):
+                            PULL["error"] = str(msg["error"])
+                            return
+                        if msg.get("digest") and msg.get("total"):
+                            layers[msg["digest"]] = (int(msg["total"]), int(msg.get("completed", 0)))
+                        status = str(msg.get("status", ""))
+                        PULL.update({"status": status[:80], "done": sum(c for _, c in layers.values()),
+                                     "total": sum(t for t, _ in layers.values())})
+                        if status == "success":
+                            PULL.update({"finished": True, "status": "success"})
+                            return
+                if _PULL_CANCEL.is_set():
+                    return
+                raise OSError("the download stopped early")
+            except Exception as e:
+                if _PULL_CANCEL.is_set():
+                    return
+                attempts += 1
+                if attempts >= 4:
+                    PULL["error"] = "download failed: %s" % e
+                    return
+                PULL["status"] = "connection problem - trying again (%d/3)" % attempts
+                time.sleep(3)
+    finally:
+        _PULL_RESP["r"] = None
+        if _PULL_CANCEL.is_set():
+            PULL.update({"cancelled": True, "status": "cancelled"})
+        PULL["running"] = False
+
+
+def pull_start(slug, model=None):
+    model = (model or REVIEW_DEFAULT_MODEL).strip()
+    url = _url_for(slug)
+    with _PULL_LOCK:
+        if PULL["running"]:
+            return dict(PULL)
+        if _tags(url) is None:
+            raise RuntimeError("Ollama is not running at %s." % url)
+        _PULL_CANCEL.clear()
+        PULL.update({"running": True, "model": model, "status": "starting", "done": 0, "total": model_size(model) or 0,
+                     "error": "", "cancelled": False, "finished": False, "started": time.strftime("%Y-%m-%d %H:%M:%S")})
+        threading.Thread(target=_pull_worker, args=(url, model), name="review-model-pull", daemon=True).start()
+    return dict(PULL)
+
+
+def pull_cancel():
+    if PULL["running"]:
+        _PULL_CANCEL.set()
+        r = _PULL_RESP.get("r")
+        try:
+            if r is not None:
+                r.close()
+        except Exception:
+            pass
+    return dict(PULL)
+
+
+def pull_status():
+    return dict(PULL)

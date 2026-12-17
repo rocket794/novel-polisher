@@ -1,6 +1,7 @@
 """app.py - Novel Polisher: standalone Flask UI on 127.0.0.1:5050 (env POLISHER_PORT)."""
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from flask import Flask, abort, jsonify, render_template, request, send_from_dir
 
 import polisher as P
 import glossary_review as GR
+import update_check as UC
 import listen
 
 app = Flask(__name__, template_folder=str(P.APP_DIR / "templates"))
@@ -42,7 +44,14 @@ def index():
 
 @app.get("/api/models")
 def api_models():
-    url = request.args.get("url") or P.default_settings().get("ollama_url", "http://127.0.0.1:11434")
+    url = request.args.get("url") or ""
+    slug = request.args.get("slug") or ""
+    if not url and slug:
+        try:
+            url = str(((P.load_project(slug) or {}).get("settings") or {}).get("ollama_url") or "").strip()
+        except ValueError:
+            url = ""
+    url = url or P.default_settings().get("ollama_url", "http://127.0.0.1:11434")
     try:
         return jsonify({"ok": True, "models": P.ollama_models(url)})
     except Exception as e:
@@ -265,8 +274,81 @@ def api_review_apply(slug):
 @app.get("/api/glossary_review/model_info")
 def api_review_model_info():
     model = request.args.get("model") or ""
-    url = request.args.get("url") or P.default_settings().get("ollama_url", "http://127.0.0.1:11434")
+    url = request.args.get("url") or ""
+    slug = request.args.get("slug") or ""
+    if not url and slug:
+        try:
+            url = str(((P.load_project(slug) or {}).get("settings") or {}).get("ollama_url") or "").strip()
+        except ValueError:
+            url = ""
+    url = url or P.default_settings().get("ollama_url", "http://127.0.0.1:11434")
     return jsonify({"ok": True, "model": model, "think": P.thinking_mode(url, model) if model else None})
+
+
+@app.get("/api/projects/<slug>/glossary/review/models")
+def api_review_models(slug):
+    _proj_or_404(slug)
+    return jsonify(dict(GR.models_status(slug), ok=True))
+
+
+@app.post("/api/projects/<slug>/glossary/review/models/pull")
+def api_review_pull(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    try:
+        return jsonify({"ok": True, "pull": GR.pull_start(slug, d.get("model"))})
+    except RuntimeError as e:
+        return err(e, 409)
+
+
+@app.post("/api/projects/<slug>/glossary/review/models/pull/cancel")
+def api_review_pull_cancel(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "pull": GR.pull_cancel()})
+
+
+@app.post("/api/projects/<slug>/glossary/review/models/start_ollama")
+def api_review_start_ollama(slug):
+    _proj_or_404(slug)
+    try:
+        return jsonify(dict(GR.start_ollama(slug), ok=True))
+    except (RuntimeError, OSError) as e:
+        return err(e, 409)
+
+
+@app.get("/api/update/status")
+def api_update_status():
+    if request.args.get("check") == "1":
+        return jsonify(dict(UC.check(), ok=True))
+    return jsonify(dict(UC.status(), ok=True))
+
+
+@app.post("/api/update/install")
+def api_update_install():
+    d = request.get_json(silent=True) or {}
+    if (P.JOB.get("running") or GR.REVIEW.get("running")) and not d.get("stop_jobs"):
+        return jsonify({"ok": False, "job_running": True, "error": "a job is running"}), 409
+    if P.JOB.get("running"):
+        P.stop_job()
+    if GR.REVIEW.get("running"):
+        GR.stop()
+    try:
+        kind = UC.launch_updater()
+    except (RuntimeError, OSError) as e:
+        return err(e, 409)
+
+    def quit_later():
+        time.sleep(0.8)          # let the reply reach the browser first
+        t0 = time.time()
+        while (P.JOB.get("running") or GR.REVIEW.get("running")) and time.time() - t0 < 30:
+            time.sleep(0.5)
+        try:
+            import desktop_entry
+            desktop_entry.request_quit("update from the app")
+        except Exception:
+            os._exit(0)
+    threading.Thread(target=quit_later, name="update-quit", daemon=True).start()
+    return jsonify({"ok": True, "launcher": kind})
 
 
 @app.post("/api/projects/<slug>/export")

@@ -180,6 +180,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <span style="flex:1"></span>
   <label class="muted">Ollama model <select id="model"></select></label>
   <button id="btnModels" title="Refresh models">&#8635;</button>
+<button id="updBtn" class="primary" style="display:none;margin-left:8px" title="A newer version of Novel Polisher is available. Click to install it; the app closes and starts again by itself."></button>
   <span id="dispCtl">
     <label title="Brighter colours and thicker borders, easier to read on an older TV"><input type="checkbox" id="tvTheme"> TV / high contrast</label>
     <label title="Size of all text in the app">Text size <select id="uiScale"><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="140">140%</option><option value="150">150%</option><option value="175">175%</option></select></label>
@@ -246,9 +247,18 @@ html.tv #dispCtl label { color:#f5f5f5; }
     <p class="muted">A model checks every automatic character entry, one at a time, and suggests removing labels and titles that are not names ("Woman A", "Her Majesty"), renaming badly written names, or fixing a wrong gender. Nothing changes until you tick suggestions and press Apply. A backup of the glossary is saved first. Stop any time; Start goes on where it stopped.</p>
     <div class="row">
       <label>Model <select id="grModel"></select></label>
+      <button id="grRefresh" title="Look again which models Ollama has">Refresh</button>
+      <button id="grStartOllama" style="display:none">Start Ollama</button>
       <button id="grStart" class="primary">Start review</button>
       <button id="grStop">Stop</button>
       <button id="grReset" title="Forget all review results and start from the first entry next time">Start over</button>
+    </div>
+    <div id="grOllama" style="margin:6px 0"></div>
+    <div id="grPull" style="display:none;margin:6px 0">
+      <div id="grPullText" class="muted"></div>
+      <div style="background:#333;height:10px;border-radius:5px;max-width:480px"><div id="grPullBar" style="background:#4a9;height:10px;border-radius:5px;width:0"></div></div>
+      <button id="grPullCancel">Cancel download</button>
+      <button id="grPullRetry" style="display:none">Download again</button>
     </div>
     <div id="grHint" class="muted"></div>
     <div id="grProg" class="muted" style="margin:6px 0"></div>
@@ -696,7 +706,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   function base() { return "/api/projects/" + encodeURIComponent(slug()) + "/glossary/review"; }
   function hint(m) {
     if (!m) { $("grHint").textContent = ""; return; }
-    fetch("/api/glossary_review/model_info?model=" + encodeURIComponent(m)).then(function (r) { return r.json(); }).then(function (j) {
+    fetch("/api/glossary_review/model_info?model=" + encodeURIComponent(m) + "&slug=" + encodeURIComponent(slug())).then(function (r) { return r.json(); }).then(function (j) {
       if ($("grModel").value !== m) return;
       var t = j.think;
       $("grHint").textContent = t === "high" ? "This model thinks before it answers (set to: think hard). Good for this job; slower."
@@ -704,15 +714,76 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
         : "This model cannot think before answering (Mistral Small is one of these). A thinking model such as gpt-oss, qwen3 or magistral gives better answers here.";
     }).catch(function () { $("grHint").textContent = ""; });
   }
+  /* 1.3.7: Ollama state, model list with errors, automatic download of the review model */
+  var GM = { st: null, poll: null, autoTried: false, selectAfter: "", blocked: false };
+  function mbase() { return base() + "/models"; }
+  function gb(n) { return n ? (n / 1e9).toFixed(1) + " GB" : ""; }
+  function stopPoll() { if (GM.poll) { clearInterval(GM.poll); GM.poll = null; } }
+  function setBlocked(b) {
+    GM.blocked = b;
+    var run = !!(GR.last && GR.last.running && GR.last.slug === slug());
+    if (b) $("grStart").disabled = true; else if (!run) $("grStart").disabled = false;
+  }
+  function renderModels(st) {
+    GM.st = st;
+    var o = $("grOllama"), pull = st.pull || {};
+    $("grStartOllama").style.display = "none";
+    var pulling = !!pull.running;
+    if (st.ollama === "not_installed") {
+      o.innerHTML = "<span style='color:#f88'>Ollama is not installed on this PC. Novel Polisher needs Ollama to run models.</span> <a href='" + esc(st.download_url) + "' target='_blank' rel='noopener'>Download Ollama</a>";
+      $("grModel").innerHTML = ""; setBlocked(true); $("grPull").style.display = "none"; stopPoll(); return;
+    }
+    if (st.ollama !== "running") {
+      o.innerHTML = "<span style='color:#f88'>Ollama is not running" + (st.local ? "" : " (address " + esc(st.ollama_url) + ")") + ".</span>" + (st.local ? " Click Start Ollama, or open Ollama from the Start menu." : "");
+      $("grStartOllama").style.display = st.local ? "" : "none";
+      $("grModel").innerHTML = ""; setBlocked(true); $("grPull").style.display = "none"; stopPoll(); return;
+    }
+    var proj = (window.S && S.proj && S.proj.settings && S.proj.settings.model) || "";
+    var models = st.models || [];
+    var names = models.map(function (m) { return m.name; });
+    var cur = GM.selectAfter || $("grModel").value || (GR.last && GR.last.running && GR.last.model) || "";
+    if (GM.selectAfter && names.indexOf(GM.selectAfter) >= 0) GM.selectAfter = "";
+    if (!cur || names.indexOf(cur) < 0) {
+      var projThink = models.some(function (m) { return m.name === proj && m.thinking; });
+      var firstThink = models.filter(function (m) { return m.thinking; })[0];
+      cur = projThink ? proj : (firstThink ? firstThink.name : (names.indexOf(proj) >= 0 ? proj : (names[0] || "")));
+    }
+    $("grModel").innerHTML = models.length ? models.map(function (m) { return "<option value='" + esc(m.name) + "'>" + esc(m.name) + (m.thinking ? " (thinking)" : "") + "</option>"; }).join("") : "<option value=''>(no models)</option>";
+    $("grModel").value = cur;
+    hint($("grModel").value);
+    if (!models.length && !pulling) o.innerHTML = "<span style='color:#f88'>Ollama is running but has no models yet.</span>";
+    else o.innerHTML = "";
+    setBlocked(!models.length);
+    if (pulling) {
+      $("grPull").style.display = ""; $("grPullCancel").style.display = ""; $("grPullRetry").style.display = "none";
+      var pct = pull.total ? Math.min(100, Math.round(100 * pull.done / pull.total)) : 0;
+      $("grPullBar").style.width = pct + "%";
+      $("grPullText").textContent = "Downloading the review model " + pull.model + ": " + gb(pull.done) + (pull.total ? " of " + gb(pull.total) : "") + (pull.total ? " (" + pct + "%)" : "") + (pull.status && pull.status !== "starting" ? " - " + pull.status : "");
+      if (!GM.poll) GM.poll = setInterval(loadModelsGR, 1500);
+      return;
+    }
+    stopPoll();
+    if (pull.finished && pull.model) {
+      GM.selectAfter = pull.model;
+      if (names.indexOf(pull.model) >= 0) { $("grModel").value = pull.model; hint(pull.model); GM.selectAfter = ""; }
+      $("grPull").style.display = "none";
+      return;
+    }
+    if (pull.error || pull.cancelled) {
+      $("grPull").style.display = ""; $("grPullCancel").style.display = "none"; $("grPullRetry").style.display = "";
+      $("grPullText").textContent = pull.cancelled ? "The download of " + pull.model + " was cancelled. Ollama keeps what was already downloaded." : "The download of " + pull.model + " failed: " + pull.error;
+      return;
+    }
+    $("grPull").style.display = "none";
+    if (!st.has_thinking && !st.default_installed && !GM.autoTried && slug()) {
+      GM.autoTried = true;
+      api("POST", mbase() + "/pull", { model: st.default_model }).then(function () { loadModelsGR(); }).catch(function (e) { o.textContent = e.message; });
+    }
+  }
   function loadModelsGR() {
-    return fetch("/api/models").then(function (r) { return r.json(); }).then(function (j) {
-      var proj = (window.S && S.proj && S.proj.settings && S.proj.settings.model) || "";
-      var cur = $("grModel").value || (GR.last && GR.last.running && GR.last.model) || proj;
-      var names = (j.models || []).map(function (m) { return m.name; });
-      if (cur && names.indexOf(cur) < 0) names.unshift(cur);
-      $("grModel").innerHTML = names.map(function (n) { return "<option>" + esc(n) + "</option>"; }).join("");
-      $("grModel").value = cur;
-      hint($("grModel").value);
+    if (!slug()) return Promise.resolve();
+    return api("GET", mbase()).then(renderModels).catch(function (e) {
+      $("grOllama").innerHTML = "<span style='color:#f88'>Could not check the models: " + esc(e.message) + "</span>";
     });
   }
   function change(p) {
@@ -724,11 +795,12 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   function render(j) {
     GR.last = j;
     var run = !!(j.running && j.slug === slug());
-    $("grStart").disabled = run; $("grStop").disabled = !run; $("grReset").disabled = run; $("grModel").disabled = run;
+    $("grStart").disabled = run || GM.blocked; $("grStop").disabled = !run; $("grReset").disabled = run; $("grModel").disabled = run;
     $("grStart").textContent = (j.reviewed_total && j.reviewed_total < j.auto_total) ? "Resume review" : "Start review";
     var t = "Reviewed " + (j.reviewed_total || 0) + " of " + (j.auto_total || 0) + " automatic characters.";
     if (run) t += " Now: " + (j.current || "...") + " (" + j.done + "/" + j.total + " this run" + (j.eta_sec != null ? ", about " + fmtTime(j.eta_sec) + " left" : "") + ").";
     if (j.message && j.slug === slug()) t += " " + j.message + ".";
+    if (j.skipped_total) t += " " + j.skipped_total + " skipped (the model refused or gave an unreadable answer; those entries are unchanged).";
     if (j.last_error && j.slug === slug()) t += " Last error: " + j.last_error;
     $("grProg").textContent = t;
     var props = j.proposals || [];
@@ -778,6 +850,13 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     api("POST", base() + "/start", { model: $("grModel").value }).then(function (j) { GR.sig = null; render(j); refreshGR(); })
       .catch(function (e) { banner(e.message); });
   };
+  $("grRefresh").onclick = function () { loadModelsGR(); };
+  $("grStartOllama").onclick = function () {
+    $("grOllama").textContent = "Starting Ollama ...";
+    api("POST", mbase() + "/start_ollama", {}).then(function () { loadModelsGR(); }).catch(function (e) { $("grOllama").textContent = e.message; });
+  };
+  $("grPullCancel").onclick = function () { api("POST", mbase() + "/pull/cancel", {}).then(function () { setTimeout(loadModelsGR, 800); }).catch(function (e) { banner(e.message); }); };
+  $("grPullRetry").onclick = function () { api("POST", mbase() + "/pull", { model: (GM.st && GM.st.default_model) || "qwen3:8b" }).then(function () { loadModelsGR(); }).catch(function (e) { banner(e.message); }); };
   $("grStop").onclick = function () { api("POST", base() + "/stop", {}).then(refreshGR).catch(function (e) { banner(e.message); }); };
   $("grReset").onclick = function () {
     if (!confirm("Forget all review results for this book? Suggestions you did not apply are lost; the glossary itself is not changed.")) return;
@@ -785,10 +864,44 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   };
   [].forEach.call(document.querySelectorAll(".tab"), function (t) {
     if (t.dataset.tab !== "glossary-page") return;
-    t.addEventListener("click", function () { GR.sig = null; $("grModel").value = ""; loadModelsGR(); refreshGR(); });
+    t.addEventListener("click", function () { GR.sig = null; $("grModel").value = ""; GM.autoTried = false; loadModelsGR(); refreshGR(); });
   });
-  $("project").addEventListener("change", function () { GR.sig = null; $("grModel").value = ""; setTimeout(function () { loadModelsGR(); refreshGR(); }, 800); });
+  $("project").addEventListener("change", function () { GR.sig = null; $("grModel").value = ""; setTimeout(function () { GM.autoTried = false; loadModelsGR(); refreshGR(); }, 800); });
+  if (slug()) { loadModelsGR(); refreshGR(); }
 })();
-<\/script>
+</script>
+<script id="upd-script">
+/* 1.3.7: update indicator in the top bar */
+(function () {
+  var U = { latest: "" };
+  function show(j) {
+    var b = $("updBtn");
+    if (j && j.available && j.latest) {
+      U.latest = j.latest;
+      b.textContent = "Update to " + j.latest;
+      b.title = "Novel Polisher " + j.latest + " is available (you have " + (j.current || "?") + ")." + ((j.notes || []).length ? "\n- " + j.notes.join("\n- ") : "") + "\nClick to install it; the app closes and starts again by itself.";
+      b.style.display = "";
+    } else if (!j || !j.available) {
+      b.style.display = "none";
+    }
+  }
+  function poll() { fetch("/api/update/status").then(function (r) { return r.json(); }).then(show).catch(function () {}); }
+  $("updBtn").onclick = function () {
+    fetch("/api/update/status").then(function (r) { return r.json(); }).then(function (j) {
+      if (!j.launcher) { banner("The updater was not found, so the update cannot start from here. Start Novel Polisher with the launcher instead."); return; }
+      var msg = "Update to " + U.latest + " now? Novel Polisher will close and start again by itself.";
+      var stop = false;
+      if (j.job_running) { msg = "A job is running (polishing or glossary review). Stop it and update to " + U.latest + " now? Novel Polisher will close and start again by itself."; stop = true; }
+      if (!confirm(msg)) return;
+      $("updBtn").disabled = true;
+      api("POST", "/api/update/install", { stop_jobs: stop }).then(function () {
+        document.body.innerHTML = "<div style='padding:40px;font-size:18px'>Updating to " + esc(U.latest) + " ...<br><br>Novel Polisher closes now. The launcher opens in the browser, installs the update and starts Novel Polisher again.</div>";
+      }).catch(function (e) { $("updBtn").disabled = false; banner(e.message); });
+    }).catch(function (e) { banner(e.message); });
+  };
+  setTimeout(poll, 4000);
+  setInterval(poll, 5 * 60 * 1000);
+})();
+</script>
 </body>
 </html>

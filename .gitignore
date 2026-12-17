@@ -2,6 +2,8 @@
 /projects/
 /uploads/
 /exports/
+/logs_inbox/
+/lan_logs.json
 
 # ---- Voice model for the Listen tab (separate download, ~350 MB) ----
 /tts_models/

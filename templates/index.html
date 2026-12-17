@@ -177,6 +177,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <input type="file" id="file" accept=".epub" style="display:none">
   <button id="btnPath">Load from path</button>
   <button id="btnDelete" class="danger" title="Delete this project (source EPUB on disk is not touched)">Delete</button>
+  <button id="lanBtn" title="Send logs to another PC at home, or receive them (1.3.8)">Logs</button>
   <span style="flex:1"></span>
   <label class="muted">Ollama model <select id="model"></select></label>
   <button id="btnModels" title="Refresh models">&#8635;</button>
@@ -201,6 +202,20 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <div class="progress"><div class="track"><div class="fill" id="fill"></div></div><div id="status">Load or upload an EPUB to begin.</div></div>
 </div>
 <div id="banner"></div>
+<div id="lanPanel" class="card" style="display:none;margin:10px 14px">
+  <h3 style="margin-top:0">Logs on the home network <button id="lanClose" style="float:right">Close</button></h3>
+  <p class="muted">Sends this PC's Novel Polisher logs, settings (passwords and keys removed) and version info straight to another PC in your home. No book text is sent, and nothing goes over the internet.</p>
+  <div class="row"><label>Pairing code (the same on both PCs) <input id="lanCode" maxlength="16" style="width:9em;text-transform:uppercase" autocomplete="off"></label> <button id="lanSaveCode">Save code</button> <button id="lanNewCode" title="Make a new random code (then type it on the other PC too)">New code</button></div>
+  <h4 style="margin:12px 0 4px">Send logs from this PC</h4>
+  <div class="row"><button id="lanSearch">Search network</button> <select id="lanFound"><option value="">(click Search network)</option></select>
+    <label>or type the PC name or IP <input id="lanTarget" placeholder="e.g. NANORYA or 192.168.1.20" style="width:16em"></label>
+    <button id="lanSend" class="primary">Send logs</button></div>
+  <div id="lanSendMsg" style="margin:6px 0"></div>
+  <h4 style="margin:12px 0 4px">Receive logs from other PCs</h4>
+  <label><input type="checkbox" id="lanRecv"> Receive logs from other PCs</label>
+  <div id="lanRecvInfo" class="muted" style="margin:6px 0"></div>
+</div>
+<div id="lanToast" style="display:none;position:fixed;right:16px;bottom:16px;z-index:50;max-width:400px;background:#1f3b2c;color:#e6ffe9;border:1px solid #4a9;border-radius:8px;padding:10px 14px;box-shadow:0 2px 10px rgba(0,0,0,.4);cursor:pointer"></div>
 <div class="tabs">
   <div class="tab on" data-tab="chapters-page">Chapters &amp; Preview</div>
   <div class="tab" data-tab="glossary-page">Glossary</div>
@@ -786,6 +801,16 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
       $("grOllama").innerHTML = "<span style='color:#f88'>Could not check the models: " + esc(e.message) + "</span>";
     });
   }
+  function isGender(p) { return p.action === "fix_gender" || (p.action === "rename" && !!p.gender); }
+  function evHtml(p) {
+    var e = p.ev;
+    if (!e) return "";
+    var s = "<div class='muted' style='margin-top:4px'>Text check: " + (e.m || 0) + " male sign(s), " + (e.f || 0) + " female sign(s) in " + (e.mentions || 0) + " mentions (" + (e.chapters || 0) + " chapters).</div>";
+    (e.examples || []).forEach(function (x) {
+      s += "<div class='muted' style='font-size:12px;margin-top:2px'>" + (x.g === p.gender ? "&#10003;" : "&#10007;") + " ch. " + esc(x.ch) + ": &ldquo;" + esc(x.q) + "&rdquo;</div>";
+    });
+    return s;
+  }
   function change(p) {
     if (p.action === "remove") return "remove";
     if (p.action === "rename") return "rename to <b>" + esc(p.new_name) + "</b>" + (p.gender ? " (" + esc(p.gender) + ", " + esc(p.pronouns) + ")" : "");
@@ -804,20 +829,28 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     if (j.last_error && j.slug === slug()) t += " Last error: " + j.last_error;
     $("grProg").textContent = t;
     var props = j.proposals || [];
-    var sig = props.map(function (p) { return p.key + p.action + p.new_name + p.gender; }).join("|");
+    var sig = props.map(function (p) { return p.key + p.action + p.new_name + p.gender; }).join("|") + "#" + (j.gender_dropped_total || 0);
     if (sig === GR.sig) return;
     GR.sig = sig; GR.props = props;
-    if (!props.length) { $("grProps").innerHTML = "<p class='muted'>No suggestions yet.</p>"; return; }
-    var counts = {};
-    props.forEach(function (p) { counts[p.action] = (counts[p.action] || 0) + 1; });
-    $("grProps").innerHTML = "<p>" + props.length + " suggestions (" + Object.keys(counts).map(function (k) { return counts[k] + " " + k.replace("_", " "); }).join(", ") + ")." +
-      " <button id='grAll'>Tick all</button> <button id='grNone'>Untick all</button> <button id='grApply' class='primary'>Apply ticked</button></p>" +
-      "<table><thead><tr><th style='width:30px'></th><th style='width:22%'>Entry</th><th style='width:22%'>Change</th><th>Why</th><th style='width:60px'>Ch.</th></tr></thead><tbody>" +
-      props.map(function (p, i) {
-        return "<tr><td><input type='checkbox' class='grTick' data-i='" + i + "'></td><td>" + esc(p.name) + "</td><td>" + change(p) + "</td><td>" + esc(p.reason) + "</td><td>" + esc(p.first_ch || "") + "</td></tr>";
-      }).join("") + "</tbody></table>";
+    if (!props.length) { $("grProps").innerHTML = "<p class='muted'>No suggestions yet." + (j.gender_dropped_total ? " (" + j.gender_dropped_total + " gender change(s) the model suggested were left out because the book's text does not clearly support them.)" : "") + "</p>"; return; }
+    /* 1.3.8: gender suggestions (checked against the book's text by the program) get their own group, never ticked */
+    var counts = {}, main = [], gen = [];
+    props.forEach(function (p, i) { counts[p.action] = (counts[p.action] || 0) + 1; (isGender(p) ? gen : main).push(i); });
+    var head = "<tr><th style='width:30px'></th><th style='width:22%'>Entry</th><th style='width:22%'>Change</th><th>Why</th><th style='width:60px'>Ch.</th></tr>";
+    function row(i, cls) {
+      var p = props[i];
+      return "<tr><td><input type='checkbox' class='" + cls + "' data-i='" + i + "'></td><td>" + esc(p.name) + "</td><td>" + change(p) + "</td><td>" + esc(p.reason) + (cls === "grTickG" ? evHtml(p) : "") + "</td><td>" + esc(p.first_ch || "") + "</td></tr>";
+    }
+    var h = "<p>" + props.length + " suggestions (" + Object.keys(counts).map(function (k) { return counts[k] + " " + k.replace("_", " "); }).join(", ") + ")." +
+      " <button id='grAll'>Tick all</button> <button id='grNone'>Untick all</button> <button id='grApply' class='primary'>Apply ticked</button></p>";
+    if (main.length) h += "<table><thead>" + head + "</thead><tbody>" + main.map(function (i) { return row(i, "grTick"); }).join("") + "</tbody></table>";
+    if (gen.length) h += "<h4 style='margin:14px 0 4px'>Gender suggestions (check carefully)</h4>" +
+      "<p class='muted'>The program counted he/she after the name and Brother/Mr./Uncle or Sister/Mrs./Miss/Aunt before it, in every chapter, leaving out quoted speech and pronouns that belong to another person. These are shown only when that count clearly supports the change. Tick all does not tick them: read the quotes and tick each one yourself.</p>" +
+      "<table><thead>" + head + "</thead><tbody>" + gen.map(function (i) { return row(i, "grTickG"); }).join("") + "</tbody></table>";
+    if (j.gender_dropped_total) h += "<p class='muted'>" + j.gender_dropped_total + " gender change(s) the model suggested were left out because the book's text does not clearly support them.</p>";
+    $("grProps").innerHTML = h;
     $("grAll").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick"), function (c) { c.checked = true; }); };
-    $("grNone").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick"), function (c) { c.checked = false; }); };
+    $("grNone").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick, .grTickG"), function (c) { c.checked = false; }); };
     $("grApply").onclick = applyTicked;
   }
   function refreshGR() {
@@ -830,7 +863,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     }).catch(function (e) { $("grProg").textContent = e.message; });
   }
   function applyTicked() {
-    var keys = [].filter.call(document.querySelectorAll(".grTick"), function (c) { return c.checked; })
+    var keys = [].filter.call(document.querySelectorAll(".grTick, .grTickG"), function (c) { return c.checked; })
       .map(function (c) { return GR.props[+c.dataset.i].key; });
     if (!keys.length) { banner("Tick the suggestions to apply first."); return; }
     if (window.S && S.dirty) { banner("Save or reload the glossary first."); return; }
@@ -901,6 +934,89 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   };
   setTimeout(poll, 4000);
   setInterval(poll, 5 * 60 * 1000);
+})();
+</script>
+<script id="lan-script">
+/* 1.3.8 LAN log sharing: Logs button in the top bar; send logs to / receive logs from another PC at home */
+(function () {
+  var L = { st: null, poll: null, last: 0, primed: false, tt: null };
+  function msg(t, ok) { var e = $("lanSendMsg"); e.style.color = ok === true ? "#7d7" : (ok === false ? "#f88" : ""); e.textContent = t || ""; }
+  function toast(t) {
+    var e = $("lanToast");
+    e.textContent = t; e.style.display = "";
+    e.onclick = function () { e.style.display = "none"; };
+    clearTimeout(L.tt); L.tt = setTimeout(function () { e.style.display = "none"; }, 20000);
+  }
+  function who(st) { return st.pc_name + (st.ips && st.ips.length ? " (IP " + st.ips.join(" / ") + ")" : ""); }
+  function render(st) {
+    L.st = st;
+    var s = st.settings || {};
+    if (document.activeElement !== $("lanCode")) $("lanCode").value = s.code || "";
+    if (document.activeElement !== $("lanTarget") && !$("lanTarget").value) $("lanTarget").value = s.send_to || "";
+    $("lanRecv").checked = !!s.receive;
+    var t;
+    if (s.receive) {
+      t = st.receiving ? "Receiving is on. " : "Receiving is turned on but not running" + (st.error ? ": " + st.error : "") + ". ";
+      if (st.receiving && st.error) t += st.error + ". ";
+      t += "On the other PC click Logs, then Search network (or type this PC's name or IP: " + who(st) + "), type the pairing code " + (s.code || "") + " and click Send logs. Received logs are saved in " + st.inbox + ".";
+    } else {
+      t = "Off. Turn it on only on the PC that should collect the logs. This PC is " + who(st) + ".";
+    }
+    t += " The first time receiving is turned on, Windows Firewall asks whether to allow " + (st.frozen ? "Novel Polisher" : "Python (pythonw.exe, which runs Novel Polisher)") + ": tick Private networks and click Allow. Only computers on the home network are accepted.";
+    $("lanRecvInfo").textContent = t;
+    (st.events || []).forEach(function (e) {
+      if (L.primed && e.id > L.last) {
+        toast("Logs received from " + e.from + " at " + String(e.at || "").slice(11, 16) + ". Saved in " + e.folder + ".");
+        banner("Logs received from " + e.from + ": saved in " + e.folder, "info");
+      }
+    });
+    L.last = Math.max(L.last, st.last_event || 0);
+    L.primed = true;
+    if (s.receive && !L.poll) L.poll = setInterval(load, 10000);
+    if (!s.receive && L.poll) { clearInterval(L.poll); L.poll = null; }
+  }
+  function load() { return api("GET", "/api/lan/status?since=" + L.last).then(render).catch(function () {}); }
+  $("lanBtn").onclick = function () {
+    var p = $("lanPanel"), open = p.style.display === "none";
+    p.style.display = open ? "" : "none";
+    if (open) load();
+  };
+  $("lanClose").onclick = function () { $("lanPanel").style.display = "none"; };
+  $("lanSaveCode").onclick = function () {
+    api("POST", "/api/lan/settings", { code: $("lanCode").value }).then(function (j) { render(j); msg("Pairing code saved. Use the same code on the other PC.", true); })
+      .catch(function (e) { msg(e.message, false); });
+  };
+  $("lanNewCode").onclick = function () {
+    api("POST", "/api/lan/new_code", {}).then(function (j) { render(j); msg("New pairing code: " + j.settings.code + ". Type it on the other PC too.", true); })
+      .catch(function (e) { msg(e.message, false); });
+  };
+  $("lanRecv").onchange = function () {
+    var on = this.checked;
+    api("POST", "/api/lan/settings", { receive: on, code: $("lanCode").value }).then(function (j) {
+      render(j);
+      if (on && j.receiving) banner("Receiving logs from other PCs. If Windows Firewall asks now, tick Private networks and click Allow.", "info");
+      else if (on) banner("Could not start receiving: " + (j.error || "unknown error"));
+    }).catch(function (e) { $("lanRecv").checked = !on; banner(e.message); });
+  };
+  $("lanSearch").onclick = function () {
+    var b = this;
+    b.disabled = true; msg("Searching the home network...");
+    api("POST", "/api/lan/discover", {}).then(function (j) {
+      var f = (j.found || []).filter(function (x) { return !x.self; });
+      $("lanFound").innerHTML = f.length ? f.map(function (x) { return "<option value='" + esc(x.ip) + "'>" + esc(x.name) + " (" + esc(x.ip) + ")</option>"; }).join("")
+        : "<option value=''>(none found)</option>";
+      if (f.length) { $("lanTarget").value = f[0].ip; msg("Found " + f.length + " PC(s) that receive logs.", true); }
+      else msg("No PC answered. Check that \"Receive logs from other PCs\" is ticked on the other PC, or type its name or IP address.", false);
+    }).catch(function (e) { msg(e.message, false); }).then(function () { b.disabled = false; });
+  };
+  $("lanFound").onchange = function () { if (this.value) $("lanTarget").value = this.value; };
+  $("lanSend").onclick = function () {
+    var b = this, target = $("lanTarget").value.trim() || $("lanFound").value;
+    b.disabled = true; msg("Collecting and sending the logs...");
+    api("POST", "/api/lan/send", { target: target, code: $("lanCode").value }).then(function (j) { msg(j.message, !!j.sent); })
+      .catch(function (e) { msg(e.message, false); }).then(function () { b.disabled = false; });
+  };
+  load();
 })();
 </script>
 </body>

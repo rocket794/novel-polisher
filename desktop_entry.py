@@ -549,6 +549,11 @@ def main():
     try:
         import update_check
         update_check.start_background()      # 1.3.7: update indicator in the top bar
+        try:
+            import lan_logs
+            lan_logs.start_if_enabled()          # 1.3.8: "Receive logs from other PCs" (off unless turned on)
+        except Exception as e:
+            _say("Log receiver could not start: %s" % e)
     except Exception:
         _say("Update check could not start:\n" + traceback.format_exc())
     _say("Novel Polisher is running at %s. It shows an icon by the clock; right-click it to open or quit." % url)

@@ -34,14 +34,26 @@ REVIEW_DEFAULTS = {
         "\"House\", \"Water\").\n"
         "- fix_gender: a real named character whose gender or pronouns are wrong according to the notes and the text. "
         "Give gender (male, female, nonbinary or unknown) and pronouns (he/him, she/her, they/them).\n"
-        "Think it through carefully, using the name, the notes and the text excerpt. When it is a real name and you are "
-        "not sure, choose keep. Answer with ONLY a JSON object: "
+        "Gender rules (for fix_gender, or a gender given with rename):\n"
+        "- Translation slips: these novels are machine-translated, and a single \"Sister X\", \"Miss X\", \"her\" or "
+        "\"Brother X\", \"his\" next to a name is often a translation mistake. One word is never enough; suggest a "
+        "change only when the text clearly and repeatedly shows the other gender in different chapters.\n"
+        "- Quoted speech: words inside quotes are often said BY this character TO someone else (\"Girl, ...\" spoken by "
+        "X is about the listener, not about X). Never use words inside quotes as evidence for X's own gender.\n"
+        "- Nearby pronouns: a he/she close to the name often belongs to another person in the same sentence (the one X "
+        "talks to, looks at or helps). Only count pronouns that clearly refer to X.\n"
+        "- The program's pronoun count over several chapters is given with the entry. If it does not clearly support the "
+        "new gender, choose keep. The program drops gender suggestions that its count does not support.\n"
+        "- If the entry has gender_changes (a gender timeline), never suggest fix_gender.\n"
+        "Think it through carefully, using the name, the notes, the pronoun count and the text excerpts. When it is a real "
+        "name and you are not sure, choose keep. Answer with ONLY a JSON object: "
         "{\"action\": \"keep|rename|remove|fix_gender\", \"new_name\": \"\", \"gender\": \"\", \"pronouns\": \"\", "
         "\"reason\": \"one short line\"}"
     ),
     "user": (
-        "Book: {book_title}\n\nGlossary entry:\n{entry}\n\n"
-        "Text from chapter {chapter}, where this entry first appeared:\n<<<\n{snippet}\n>>>"
+        "Book: {book_title}\n\nGlossary entry:\n{entry}\n\n{evidence}\n\n"
+        "Text where this name appears (chapter {chapter}, where it first appeared, then up to two other chapters):\n"
+        "<<<\n{snippet}\n>>>"
     ),
 }
 
@@ -93,6 +105,8 @@ def _entry_text(c):
     for f in ("gender", "pronouns", "notes", "first_ch", "seen"):
         if c.get(f) not in (None, ""):
             lines.append("%s: %s" % (f, c[f]))
+    if c.get("aliases"):
+        lines.append("also called: " + ", ".join(str(a) for a in c["aliases"][:6]))
     gcs = c.get("gender_changes") or []
     if gcs:
         lines.append("gender_changes: " + "; ".join(
@@ -126,6 +140,236 @@ def snippet(slug, chapter, name, width=900):
     return ("(the name is not written in chapter %s; its start:)\n" % chapter + t[:width // 2]) if t else "(chapter text not found)"
 
 
+# ---------------------------------------------------------------- 1.3.8: gender suggestions are checked by code
+# The model saw one excerpt and was easily fooled: a translation slip ("Sister Shito" for a boy), a word said BY the
+# character TO someone else ("Girl, ..."), or a pronoun that belongs to another person in the same sentence. Now the
+# program counts male and female signs for every mention of the name across the book, and a gender suggestion is only
+# shown when that count clearly supports it. Otherwise it is dropped (kept in the review file as "dropped_gender").
+import re as _re
+import wordcheck as _W
+
+_M_TITLE = r"brother(?:-in-law)?|mr\.?|mister|uncle|grandpa|grandfather|young\s+master|sir|lord|father|dad|daddy|prince|king|emperor|husband"
+_F_TITLE = r"sister(?:-in-law)?|mrs\.?|miss|ms\.?|madam|madame|aunt|auntie|aunty|grandma|grandmother|granny|lady|young\s+lady|mother|mom|mum|princess|queen|empress|wife"
+_MT_BEFORE = _re.compile(r"(?<![A-Za-z])(?:%s)[\s\-]+$" % _M_TITLE, _re.I)
+_FT_BEFORE = _re.compile(r"(?<![A-Za-z])(?:%s)[\s\-]+$" % _F_TITLE, _re.I)
+_MT_START = _re.compile(r"(?:%s)[\s\-]+[A-Z]" % _M_TITLE, _re.I)
+_FT_START = _re.compile(r"(?:%s)[\s\-]+[A-Z]" % _F_TITLE, _re.I)
+_MP = _re.compile(r"\b(?:he|himself)\b", _re.I)
+_FP = _re.compile(r"\b(?:she|herself)\b", _re.I)
+_PEOPLE = _re.compile(r"\b(?:man|men|woman|women|girl|girls|boy|boys|lady|ladies|mother|father|mom|dad|wife|husband|sister|"
+                      r"brother|aunt|auntie|uncle|child|children|kid|kids|daughter|son|grandma|grandpa|granny|grandmother|"
+                      r"grandfather|someone|somebody|everyone|people|person|guy|youth|maid|servant|elder|teacher|master|"
+                      r"doctor|officer|nurse|baby)\b", _re.I)
+_SENT_END = _re.compile(r"[.!?]")
+_CAP = _re.compile(r"\b[A-Z][a-z]+\b")
+_FUNC = set("he she his him her hers they them their it its we us our you your i me my this that these those the a an and "
+            "but then when after before while as so if or with without at in on of to for from by not no yes just only "
+            "even also still however suddenly seeing hearing although though because since until once now".split())
+_TXT = {"slug": None, "t": {}, "n": 0}
+EV_MAX_MENTIONS = 160
+EV_MAX_VOTES = 40
+
+
+def _chapter_count(slug):
+    if _TXT["slug"] != slug:
+        _TXT.update(slug=slug, t={}, n=len((P.load_project(slug) or {}).get("chapters", []) or []))
+    return _TXT["n"]
+
+
+def _chapter_text(slug, n):
+    _chapter_count(slug)
+    t = _TXT["t"].get(n)
+    if t is None:
+        t = P.read_text(P.src_path(slug, n)) or P.read_text(P.pol_path(slug, n)) or ""
+        _TXT["t"][n] = t
+    return t
+
+
+def _mask_quotes(t):
+    """The text with everything inside quotes (and the quote marks) replaced by spaces, same length."""
+    out, inq = list(t), False
+    for i, ch in enumerate(t):
+        if ch == "\u201c":
+            inq = True
+        elif ch == "\u201d":
+            inq = False
+        elif ch == '"':
+            inq = not inq
+        elif not inq:
+            continue
+        out[i] = " "
+    return "".join(out)
+
+
+def _name_variants(c):
+    out = []
+    for n in [c.get("name"), c.get("target")] + list(c.get("aliases") or []):
+        n = str(n or "").strip()
+        if len(n) >= 2 and P._key(n) not in [P._key(x) for x in out]:
+            out.append(n)
+    return out
+
+
+def _excerpt(t, m, width=240):
+    a = max(0, m.start() - width // 3)
+    b = min(len(t), m.end() + width * 2 // 3)
+    while a > 0 and not t[a - 1].isspace():
+        a -= 1
+    while b < len(t) and not t[b].isspace():
+        b += 1
+    return ("..." if a else "") + t[a:b].strip() + ("..." if b < len(t) else "")
+
+
+def _vote(para, nq, m, own):
+    """male / female / None for one mention of the name."""
+    g = m.group(0)
+    if _MT_START.match(g):
+        return "male"
+    if _FT_START.match(g):
+        return "female"
+    pre = para[max(0, m.start() - 30):m.start()]
+    if _MT_BEFORE.search(pre):
+        return "male"
+    if _FT_BEFORE.search(pre):
+        return "female"
+    if nq[m.start()] == " ":
+        return None                      # the name is inside quoted speech: nearby pronouns belong to the speaker
+    stop = _SENT_END.search(nq, m.end())
+    w = nq[m.end():stop.start() if stop else len(nq)]
+    cut = len(w)
+    pm = _PEOPLE.search(w)
+    if pm:
+        cut = pm.start()                 # "... glared at the woman, she ..." : the pronoun is the woman's
+    for tm in _CAP.finditer(w, 0, cut):
+        tok = tm.group(0)
+        low = tok.lower()
+        if tok in own or low in _FUNC or low in _W.COMMON_EN or low in _W.TITLE_WORDS:
+            continue
+        cut = tm.start()                 # another named person: pronouns after it may be theirs
+        break
+    w = w[:cut]
+    mm, ff = len(_MP.findall(w)), len(_FP.findall(w))
+    return "male" if mm > ff else ("female" if ff > mm else None)
+
+
+def gender_evidence(slug, c, _unused=None):
+    """Counts male and female signs for the mentions of the entry's name (name, target and aliases) across the book,
+    starting at its first chapter: a title right before the name (Brother/Mr./Uncle... or Sister/Mrs./Miss/Aunt...),
+    or he/himself vs she/herself after the name in the same sentence. Words inside quotes and pronouns after another
+    person's name are not counted. One vote per mention. Also picks excerpts from other chapters for the model."""
+    names = _name_variants(c)
+    ev = {"male": 0, "female": 0, "mentions": 0, "chapters": 0, "ex": {"male": [], "female": []}, "snips": []}
+    if not names or not slug:
+        return ev
+    try:
+        total = _chapter_count(slug)
+    except Exception:
+        return ev
+    rx = _re.compile(r"(?<![A-Za-z])(?:%s)(?![A-Za-z])" % "|".join(_re.escape(n) for n in sorted(names, key=len, reverse=True)))
+    own = set(tok for n in names for tok in _re.findall(r"[A-Za-z]+", n))
+    try:
+        first = max(1, int(c.get("first_ch") or 1))
+    except (TypeError, ValueError):
+        first = 1
+    chs, cands = set(), []
+    for n in list(range(first, total + 1)) + list(range(1, min(first, total + 1))):
+        t = _chapter_text(slug, n)
+        if not t or not rx.search(t):
+            continue
+        for para in t.split("\n"):
+            if not rx.search(para):
+                continue
+            nq = _mask_quotes(para)
+            for m in rx.finditer(para):
+                ev["mentions"] += 1
+                v = _vote(para, nq, m, own)
+                if v:
+                    ev[v] += 1
+                    chs.add(n)
+                    if len(ev["ex"][v]) < 3 and n not in [e[0] for e in ev["ex"][v]]:
+                        ev["ex"][v].append((n, _excerpt(para, m)))
+                if n != first and (not cands or (n - cands[-1][0] >= 3 and len(cands) < 12)) and len(para) > 40:
+                    cands.append((n, _excerpt(para, m, 450)))
+        if ev["mentions"] >= EV_MAX_MENTIONS or ev["male"] + ev["female"] >= EV_MAX_VOTES:
+            break
+    ev["chapters"] = len(chs)
+    if cands:
+        pick = [cands[len(cands) // 2], cands[-1]] if len(cands) > 1 else cands[:1]
+        ev["snips"] = sorted(set(pick), key=lambda x: x[0])
+    return ev
+
+
+def evidence_text(ev, c):
+    if c.get("gender_changes"):
+        return "Program note: this entry has a gender timeline (gender_changes), so its gender is not reviewed."
+    return ("Program check of the gender over the whole book (one vote per mention; words inside quotes and pronouns "
+            "that come after another person's name are not counted): male signs %d (he/himself after the name, "
+            "Brother/Mr./Uncle/... before it), female signs %d (she/herself, Sister/Mrs./Miss/Aunt/...), from %d "
+            "mentions; stored gender: %s." % (ev.get("male", 0), ev.get("female", 0), ev.get("mentions", 0),
+                                               c.get("gender") or "unknown"))
+
+
+def _ev_small(ev, gender=None):
+    out = {"m": ev.get("male", 0), "f": ev.get("female", 0), "mentions": ev.get("mentions", 0), "chapters": ev.get("chapters", 0)}
+    if gender in ("male", "female"):
+        other = "female" if gender == "male" else "male"
+        ex = [{"ch": n, "g": gender, "q": q} for n, q in ev["ex"][gender][:2]]
+        ex += [{"ch": n, "g": other, "q": q} for n, q in ev["ex"][other][:1]]
+        out["examples"] = ex
+    return out
+
+
+def _gate_why(g, c, ev):
+    """None when the count clearly supports gender g, otherwise why the suggestion is dropped."""
+    if c.get("gender_changes"):
+        return "the entry has a gender timeline"
+    if g not in ("male", "female"):
+        return "the text check can only confirm male or female"
+    other = "female" if g == "male" else "male"
+    s_new, s_old = ev.get(g, 0), ev.get(other, 0)
+    if s_new < 3:
+        return "the text has only %d %s sign(s) for this name" % (s_new, g)
+    if s_new < 4 * s_old:
+        return "the text has %d %s and %d %s signs, not a clear majority" % (s_new, g, s_old, other)
+    return None
+
+
+def gate_gender(res, c, ev):
+    g = res.get("gender") or ""
+    if res.get("action") not in ("fix_gender", "rename") or not g:
+        res["ev"] = _ev_small(ev)
+        return res
+    why = _gate_why(g, c, ev)
+    if why is None:
+        res["gender_check"] = "supported"
+        res["ev"] = _ev_small(ev, g)
+        return res
+    res["dropped_gender"] = {"gender": g, "pronouns": res.get("pronouns") or "", "why": why}
+    res["gender"], res["pronouns"] = "", ""
+    if res.get("action") == "fix_gender":
+        res["action"] = "keep"
+    res["gender_check"] = "dropped"
+    res["ev"] = _ev_small(ev)
+    return res
+
+
+def _regate_old(slug, st, by):
+    """Gender suggestions saved by 1.3.6/1.3.7 (not checked yet) are checked once now. Returns True if any changed."""
+    changed = False
+    for k, r in st.get("reviewed", {}).items():
+        c = by.get(k)
+        if not c or r.get("gender_check") or not r.get("gender") or r.get("action") not in ("fix_gender", "rename"):
+            continue
+        if r.get("snapshot") != _snap(c):
+            continue
+        try:
+            gate_gender(r, c, gender_evidence(slug, c))
+        except Exception as e:
+            r["gender_check"] = "error: %s" % e
+        changed = True
+    return changed
+
+
 def _normalize(obj, c):
     if not isinstance(obj, dict):
         return None
@@ -144,19 +388,26 @@ def _normalize(obj, c):
             "pronouns": pron if act in ("rename", "fix_gender") else "", "reason": str(obj.get("reason") or "").strip()[:240]}
 
 
-def review_one(settings, prompts, model, think, book_title, slug, c):
+def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=None):
+    ev = gender_evidence(slug, c, names_rx)
+    snips = [snippet(slug, c.get("first_ch"), c.get("name") or "", width=700)]
+    for ch, ex in ev.get("snips", [])[:2]:
+        snips.append("[chapter %s] %s" % (ch, ex))
+    if len(snips) > 1:
+        snips[0] = "[chapter %s] %s" % (c.get("first_ch") or "?", snips[0])
     user = P.fill(_text(prompts, "user"), {"book_title": book_title or "", "entry": _entry_text(c),
                                            "chapter": c.get("first_ch") or "?",
-                                           "snippet": snippet(slug, c.get("first_ch"), c.get("name") or "")})
+                                           "evidence": evidence_text(ev, c),
+                                           "snippet": "\n...\n".join(snips)})
     err = ""
     for attempt in range(2):
         content, _ = P.ollama_chat(settings, _text(prompts, "system"), user, fmt="json", temperature=0.2, think=think, model=model)
         res = _normalize(P._parse_json_obj(content), c)
         if res:
-            return res
+            return gate_gender(res, c, ev)
         err = "unreadable answer: %s" % (content or "")[:160]
     # 1.3.7: a refusal or garbled reply twice: the entry is marked "skipped" and left unchanged (not retried on resume)
-    return {"action": "skipped", "new_name": "", "gender": "", "pronouns": "", "reason": err}
+    return {"action": "skipped", "new_name": "", "gender": "", "pronouns": "", "reason": err, "ev": _ev_small(ev)}
 
 
 def status(slug):
@@ -167,6 +418,12 @@ def status(slug):
     if slug:
         gl = P.load_glossary(slug)
         by = {P._key(c.get("name")): c for c in gl.get("characters", [])}
+        if not (REVIEW.get("running") and REVIEW.get("slug") == slug):
+            try:
+                if _regate_old(slug, st, by):
+                    P.write_json(state_path(slug), st)
+            except Exception:
+                pass
         autos = [c for c in gl.get("characters", []) if c.get("auto")]
         applied = set(st.get("applied", []))
         props, reviewed_now, skipped_now = [], 0, 0
@@ -181,7 +438,9 @@ def status(slug):
                     props.append(dict(r, key=k, first_ch=c.get("first_ch"), seen=c.get("seen"),
                                       cur_gender=c.get("gender", ""), cur_pronouns=c.get("pronouns", "")))
         props.sort(key=lambda p: (int(p.get("first_ch") or 0), p.get("name", "").lower()))
-        out.update({"proposals": props, "auto_total": len(autos), "reviewed_total": reviewed_now,
+        dropped = sum(1 for k, r in st.get("reviewed", {}).items() if r.get("dropped_gender") and by.get(k) is not None
+                      and r.get("snapshot") == _snap(by[k]))
+        out.update({"proposals": props, "gender_dropped_total": dropped, "auto_total": len(autos), "reviewed_total": reviewed_now,
                     "skipped_total": skipped_now, "saved_model": st.get("model", ""), "updated": st.get("updated")})
     return out
 
@@ -291,6 +550,31 @@ def _worker(slug, model):
         REVIEW.update({"running": False, "current": "", "finished": time.strftime("%Y-%m-%d %H:%M:%S"), "eta_sec": None})
 
 
+def _keep_alias(other, c):
+    """1.3.8: an alias merged into an existing entry ("A Ran" -> Murong Lingran) stays in that entry's aliases and
+    notes, so the polish prompt and the auto glossary still know it. It is never silently deleted."""
+    have = {P._key(other.get("name"))} | {P._key(a) for a in other.get("aliases") or []}
+    if other.get("target"):
+        have.add(P._key(other["target"]))
+    aliases = [str(a) for a in other.get("aliases") or [] if str(a or "").strip()]
+    added = []
+    for a in [c.get("name"), c.get("target")] + list(c.get("aliases") or []):
+        a = str(a or "").strip()
+        if a and P._key(a) not in have:
+            have.add(P._key(a))
+            aliases.append(a)
+            added.append(a)
+    other["aliases"] = aliases
+    notes = str(other.get("notes") or "").strip()
+    miss = [a for a in added if a.lower() not in notes.lower()]
+    if miss:
+        notes = (notes.rstrip(" .;") + ("; " if notes else "") + "also called " + ", ".join(miss)).strip()
+        other["notes"] = notes
+    if other.get("auto") and added:
+        other["auto"] = False
+    return added
+
+
 def apply(slug, keys):
     """Apply the ticked proposals. Backs up glossary.json to glossary_backups/ first. Returns a summary."""
     keys = [P._key(k) for k in (keys or []) if str(k or "").strip()]
@@ -323,6 +607,7 @@ def apply(slug, keys):
                 nk = P._key(r.get("new_name"))
                 other = by.get(nk)
                 if other is not None and other is not c:
+                    _keep_alias(other, c)
                     other["seen"] = int(other.get("seen", 1) or 1) + int(c.get("seen", 1) or 1)
                     if c.get("first_ch") and (not other.get("first_ch") or int(c["first_ch"]) < int(other["first_ch"])):
                         other["first_ch"] = c["first_ch"]

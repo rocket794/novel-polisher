@@ -10,6 +10,7 @@ from flask import Flask, abort, jsonify, render_template, request, send_from_dir
 import polisher as P
 import glossary_review as GR
 import update_check as UC
+import lan_logs as LAN
 import listen
 
 app = Flask(__name__, template_folder=str(P.APP_DIR / "templates"))
@@ -208,6 +209,8 @@ def api_glossary_save(slug):
             if o:
                 c.setdefault("seen", o.get("seen"))
                 c.setdefault("first_ch", o.get("first_ch"))
+                if o.get("aliases"):
+                    c.setdefault("aliases", o.get("aliases"))
         for t in d.get("terms", []) or []:
             o = oldt.get(P._key(t.get("source")))
             same = o and all((o.get(k) or "") == (t.get(k) or "") for k in ("source", "target", "notes"))
@@ -375,6 +378,49 @@ def api_download(slug, filename):
     if "/" in filename or "\\" in filename or not filename.lower().endswith(".epub"):
         abort(404)
     return send_from_directory(str(d), filename, as_attachment=True, mimetype="application/epub+zip")
+
+
+# ---------------------------------------------------------------- 1.3.8: LAN log sharing (no internet)
+@app.get("/api/lan/status")
+def api_lan_status():
+    return jsonify(dict(LAN.status(request.args.get("since", 0, type=int)), ok=True))
+
+
+@app.post("/api/lan/settings")
+def api_lan_settings():
+    d = request.get_json(silent=True) or {}
+    code = d.get("code")
+    if code is not None and LAN.norm_code(code) and len(LAN.norm_code(code)) < 4:
+        return err("the pairing code needs at least 4 letters or digits")
+    s = LAN.save_settings(receive=d.get("receive"), code=code, send_to=d.get("send_to"))
+    if s["receive"] and not s["code"]:
+        s = LAN.save_settings(code=LAN.new_code())
+    if s["receive"]:
+        LAN.start_receiver()
+    else:
+        LAN.stop_receiver()
+    return jsonify(dict(LAN.status(), ok=True))
+
+
+@app.post("/api/lan/new_code")
+def api_lan_new_code():
+    LAN.save_settings(code=LAN.new_code())
+    return jsonify(dict(LAN.status(), ok=True))
+
+
+@app.post("/api/lan/discover")
+def api_lan_discover():
+    try:
+        return jsonify({"ok": True, "found": LAN.discover()})
+    except OSError as e:
+        return err("searching the network failed: %s" % e)
+
+
+@app.post("/api/lan/send")
+def api_lan_send():
+    d = request.get_json(silent=True) or {}
+    r = LAN.send(d.get("target"), d.get("code"))
+    return jsonify({"ok": True, "sent": bool(r.get("ok")), "message": r.get("message", "")})
 
 
 if __name__ == "__main__":

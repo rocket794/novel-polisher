@@ -373,6 +373,9 @@ def glossary_summary(gl, settings, chapter=None, prompts=None, rule=True):
             bits.append(pr)
         if (c.get("target") or "").strip():
             bits.append("call: " + c["target"].strip())
+        als = [str(a).strip() for a in (c.get("aliases") or []) if str(a or "").strip()] if isinstance(c.get("aliases"), list) else []
+        if als:
+            bits.append("also called: " + ", ".join(als[:6]))
         if (c.get("notes") or "").strip():
             bits.append(c["notes"].strip()[:120])
         gnote = _gender_note(c, chapter, prompts)
@@ -493,6 +496,9 @@ def merge_glossary(gl, found, chapter_num, text=None):
         stats.add(text)
     rejected = []
     by_name = {_key(c.get("name")): c for c in gl.setdefault("characters", [])}
+    for c in gl["characters"]:            # 1.3.8: an alias kept by the review counts for its character, not as a new entry
+        for a in (c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []:
+            by_name.setdefault(_key(a), c)
     for c in (found or {}).get("characters", []) or []:
         if not isinstance(c, dict):
             continue
@@ -608,6 +614,9 @@ def save_glossary(slug, gl, machine=False):
     for c in gl.get("characters", []) or []:
         if isinstance(c, dict) and str(c.get("name") or "").strip():
             e = {k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "first_ch", "seen") if c.get(k) not in (None, "")}
+            al = [str(a).strip()[:60] for a in (c.get("aliases") or []) if isinstance(a, str) and a.strip()] if isinstance(c.get("aliases"), list) else []
+            if al:
+                e["aliases"] = al[:20]   # 1.3.8: other names of this character (kept when the review merges an alias)
             gc, gp, gd = clean_gender_changes(c.get("gender_changes")), _clean_pending(c.get("gender_pending")), _clean_dismissed(c.get("gender_dismissed"))
             if gc:
                 e["gender_changes"] = gc

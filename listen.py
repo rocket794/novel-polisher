@@ -361,6 +361,8 @@ def auto_names(slug):
         return OrderedDict(hit[1])
     gl = P.load_glossary(slug)
     names = [c.get("target") or c.get("name") for c in gl.get("characters", [])]
+    for c in gl.get("characters", []):     # 1.3.8: aliases kept by the review ("A Ran") are spoken the same way
+        names += [a for a in (c.get("aliases") or []) if isinstance(a, str)] if isinstance(c.get("aliases"), list) else []
     toks = []
     for n in names:
         for tok in re.findall(r"[A-Za-z]+", str(n or "")):

@@ -33,7 +33,7 @@ def blocks(text, name):
         c = CLOSE.search(text, m.end())
         nxt = OPEN.search(text, m.end())
         if not c:
-            problems.append("%s line %d: <script> is never closed by <" + "/script>" % (name, line))
+            problems.append(("%s line %d: <script> is never closed by <" + "/script>") % (name, line))
             break
         if nxt and nxt.start() < c.start():
             problems.append("%s line %d: <script> is not closed before the next <script> on line %d"
@@ -57,7 +57,7 @@ def check(path):
     opens = len(OPEN.findall(text))
     closes = len(CLOSE.findall(text))
     if opens != closes:
-        problems.append("%s: %d <script> but %d <" + "/script>" % (name, opens, closes))
+        problems.append(("%s: %d <script> but %d <" + "/script>") % (name, opens, closes))
     node = shutil.which("node")
     checked = 0
     for line, attrs, body in bs:

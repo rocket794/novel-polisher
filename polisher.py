@@ -708,7 +708,7 @@ def delete_project(slug):
 def update_settings(slug, new):
     allowed = {"model": str, "mode": str, "name_style": str, "custom_instructions": str, "auto_glossary": bool,
                "polish_titles": bool, "polish_synopsis": bool, "chunk_words": int, "temperature": float, "num_ctx": int,
-               "timeout_sec": int, "ollama_url": str}
+               "timeout_sec": int, "ollama_url": str, "listen_original": bool}   # 1.4.0: Listen/audiobook read the original text
     prompts = load_prompts()
     with _LOCK:
         proj = load_project(slug)

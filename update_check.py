@@ -17,7 +17,10 @@ from pathlib import Path
 
 import polisher as P
 
-CHECK_EVERY = 3 * 3600
+CHECK_EVERY = 3 * 3600          # default; 1.4.0: chosen in the update window ("check_every" in update_settings.json)
+INTERVALS = {"1h": 3600, "3h": 3 * 3600, "24h": 24 * 3600, "never": 0}
+PAGE_CHECK_MIN = 600            # 1.4.0: the page asks for a check when it loads, at most once per 10 minutes
+_LAST = {"t": 0.0}
 STATE = {"current": "", "latest": "", "available": False, "notes": [], "checked": None, "error": "", "installing": False}
 _LOCK = threading.Lock()
 _STARTED = threading.Event()
@@ -32,6 +35,33 @@ def _settings():
     except Exception:
         pass
     return s
+
+
+def check_every_key():
+    k = str(_settings().get("check_every") or "3h").strip().lower()
+    return k if k in INTERVALS else "3h"
+
+
+def save_check_every(key):
+    """Save the check interval in update_settings.json, keeping every other key (repo, mode, ...)."""
+    key = str(key or "").strip().lower()
+    if key not in INTERVALS:
+        raise ValueError("unknown interval")
+    path = Path(P.APP_DIR) / "update_settings.json"
+    data = {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    if not data:
+        data = {"mode": "ask"}
+    data["check_every"] = key
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+    return key
 
 
 def current_version():
@@ -73,6 +103,7 @@ def _fetch(url, timeout):
 
 
 def check():
+    _LAST["t"] = time.time()
     s = _settings()
     cur = current_version()
     url = "https://raw.githubusercontent.com/%s/%s/version.json" % (s["repo"], s["branch"])
@@ -100,15 +131,34 @@ def status():
     except Exception:
         review_running = False
     st["job_running"] = bool(P.JOB.get("running")) or review_running
+    try:
+        import audiobook
+        st["audiobook_running"] = bool(audiobook.JOB.get("running"))
+    except Exception:
+        st["audiobook_running"] = False
+    st["job_running"] = st["job_running"] or st["audiobook_running"]
     st["launcher"] = bool(find_launcher()[0])
+    st["check_every"] = check_every_key()
+    st["current"] = st.get("current") or current_version()
     return st
+
+
+def maybe_check():
+    """Page-load check: only when the last check is older than PAGE_CHECK_MIN (any interval, even "never",
+    since opening the page is a moment she is looking)."""
+    if time.time() - _LAST["t"] >= PAGE_CHECK_MIN:
+        return check()
+    return status()
 
 
 def _loop():
     time.sleep(5)
+    check()
     while True:
-        check()
-        time.sleep(CHECK_EVERY)
+        time.sleep(30)
+        every = INTERVALS.get(check_every_key(), CHECK_EVERY)
+        if every and time.time() - _LAST["t"] >= every:
+            check()
 
 
 def start_background():

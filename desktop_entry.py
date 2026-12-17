@@ -223,6 +223,17 @@ def _open_page(url):
         pass
 
 
+def _open_player(url):
+    """1.4.0: the audiobook player in its own small window (Edge app window), else a browser tab."""
+    try:
+        import player
+        if player.open_window(url.rstrip("/") + "/player"):
+            return
+    except Exception:
+        pass
+    _open_page(url.rstrip("/") + "/player")
+
+
 # ---------------------------------------------------------------- tray icon (Windows, ctypes only - no extra packages needed)
 # 1.3.5: was pystray + Pillow. The source install on the user's PC runs with listen_env, which has neither,
 # so the tray is drawn and shown with the Windows API directly. Works the same in the .exe and the source install.
@@ -349,6 +360,8 @@ class _WinTray:
                 cmd = wparam & 0xFFFF
                 if cmd == 1:
                     _open_page(self.url)
+                elif cmd == 3:
+                    _open_player(self.url)
                 elif cmd == 2:
                     _say("Quit chosen from the tray icon.")
                     stop_jobs_for_quit()
@@ -375,6 +388,7 @@ class _WinTray:
         menu = user32.CreatePopupMenu()
         MF_STRING = 0x0
         user32.AppendMenuW(menu, MF_STRING, 1, "Open Novel Polisher")
+        user32.AppendMenuW(menu, MF_STRING, 3, "Audiobook player")
         user32.AppendMenuW(menu, MF_STRING, 2, "Quit")
         user32.SetMenuDefaultItem(menu, 1, 0)
         pt = wt.POINT()
@@ -434,13 +448,20 @@ def stop_jobs_for_quit(wait=8.0):
     try:
         import polisher as P
         import glossary_review as GR
-        busy = bool(P.JOB.get("running") or GR.REVIEW.get("running"))
+        try:
+            import audiobook as AB
+        except Exception:
+            AB = None
+        ab_running = bool(AB and AB.JOB.get("running"))
+        busy = bool(P.JOB.get("running") or GR.REVIEW.get("running") or ab_running)
         if P.JOB.get("running"):
             P.stop_job()
         if GR.REVIEW.get("running"):
             GR.stop()
+        if ab_running:
+            AB.stop()           # 1.4.0: finished chapters stay in the audiobook cache
         t0 = time.time()
-        while (P.JOB.get("running") or GR.REVIEW.get("running")) and time.time() - t0 < wait:
+        while (P.JOB.get("running") or GR.REVIEW.get("running") or (AB and AB.JOB.get("running"))) and time.time() - t0 < wait:
             time.sleep(0.2)
         if busy:
             _say("Jobs stopped before quit.")
@@ -584,6 +605,11 @@ def main():
             lan_logs.start_if_enabled()          # 1.3.8: "Receive logs from other PCs" (off unless turned on)
         except Exception as e:
             _say("Log receiver could not start: %s" % e)
+        try:
+            import player
+            player.start_if_enabled()            # 1.4.0: "Listen on phone" (off unless turned on)
+        except Exception as e:
+            _say("Phone player could not start: %s" % e)
     except Exception:
         _say("Update check could not start:\n" + traceback.format_exc())
     _say("Novel Polisher is running at %s. It shows an icon by the clock; right-click it to open or quit." % url)

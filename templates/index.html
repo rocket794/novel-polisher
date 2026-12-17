@@ -69,6 +69,14 @@ a { color:var(--acc); }
 #exports div { padding:3px 0; }
 dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; }
 dialog::backdrop { background:rgba(0,0,0,.6); }
+button.upd { background:#2a2e36; border-color:#3a3f4a; color:#c9ced8; }
+button.upd.avail { background:#2f6fe0; border-color:#5b8ef0; color:#fff; animation: updPulse 2.4s ease-in-out infinite; }
+@keyframes updPulse { 0%,100% { box-shadow:0 0 0 0 rgba(91,142,240,.0); } 50% { box-shadow:0 0 0 5px rgba(91,142,240,.45); } }
+#updModal { position:fixed; inset:0; z-index:60; background:rgba(0,0,0,.55); display:none; align-items:flex-start; justify-content:center; padding-top:8vh; }
+#updModal .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; width:min(560px,92vw); max-height:80vh; overflow:auto; box-shadow:0 6px 30px rgba(0,0,0,.5); }
+#updModal ul { margin:6px 0 10px 18px; padding:0; }
+#updModal .vrow { display:flex; gap:24px; margin:6px 0 10px; }
+#updModal .vrow b { font-size:1.15em; }
 </style>
 <link rel="stylesheet" href="/listen/static/listen_tab.css">
 <style id="gt-style">
@@ -181,7 +189,8 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <span style="flex:1"></span>
   <label class="muted">Ollama model <select id="model"></select></label>
   <button id="btnModels" title="Refresh models">&#8635;</button>
-<button id="updBtn" class="primary" style="display:none;margin-left:8px" title="A newer version of Novel Polisher is available. Click to install it; the app closes and starts again by itself."></button>
+<button id="playerBtn" style="margin-left:8px" title="Open the audiobook player in its own window (1.4.0)">&#9654; Player</button>
+<button id="updBtn" class="upd" style="margin-left:4px" title="Updates: see your version, check for a new one, choose how often to check">Update</button>
   <span id="dispCtl">
     <label title="Brighter colours and thicker borders, easier to read on an older TV"><input type="checkbox" id="tvTheme"> TV / high contrast</label>
     <label title="Size of all text in the app">Text size <select id="uiScale"><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="140">140%</option><option value="150">150%</option><option value="175">175%</option></select></label>
@@ -215,11 +224,21 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <label><input type="checkbox" id="lanRecv"> Receive logs from other PCs</label>
   <div id="lanRecvInfo" class="muted" style="margin:6px 0"></div>
 </div>
+<div id="updModal"><div class="box">
+  <h3 style="margin-top:0">Updates <button id="updClose" style="float:right">Close</button></h3>
+  <div class="vrow"><div>This version<br><b id="updCur">?</b></div><div>Newest version<br><b id="updLatest">?</b></div></div>
+  <div id="updState" style="margin:6px 0"></div>
+  <div id="updNotesWrap" style="display:none"><div class="muted">What is new:</div><ul id="updNotes"></ul></div>
+  <div class="row"><button id="updCheck">Check now</button>
+    <label>Check for updates <select id="updEvery"><option value="1h">every hour</option><option value="3h">every 3 hours</option><option value="24h">once a day</option><option value="never">never (only when I click Check now)</option></select></label></div>
+  <div class="row" style="margin-top:10px"><button id="updNow" class="primary" style="display:none">Update now</button> <span id="updJob" class="muted"></span></div>
+  <div id="updChecked" class="muted" style="margin-top:8px;font-size:.9em"></div>
+</div></div>
 <div id="lanToast" style="display:none;position:fixed;right:16px;bottom:16px;z-index:50;max-width:400px;background:#1f3b2c;color:#e6ffe9;border:1px solid #4a9;border-radius:8px;padding:10px 14px;box-shadow:0 2px 10px rgba(0,0,0,.4);cursor:pointer"></div>
 <div class="tabs">
   <div class="tab on" data-tab="chapters-page">Chapters &amp; Preview</div>
   <div class="tab" data-tab="glossary-page">Glossary</div>
-  <div class="tab" data-tab="export-page">Export EPUB</div>
+  <div class="tab" data-tab="export-page">Export</div>
 <div class="tab" data-tab="listen-page">&#127911; Listen</div>
 </div>
 <div id="chapters-page" class="page on">
@@ -307,6 +326,25 @@ html.tv #dispCtl label { color:#f5f5f5; }
     </div>
     <button id="btnExport" class="primary">Export EPUB</button>
     <p class="muted">Scene breaks become blank space (no symbols for text-to-speech to read). One heading per chapter.</p>
+  </div>
+  <div class="card" id="abCard">
+    <h3>Export audiobook</h3>
+    <p class="muted" style="margin-top:0">Makes .m4b audiobook files with the Listen voice, speed, pause and name pronunciations (as set in the Listen tab), one chapter mark per chapter. You can stop and start again later; finished chapters are kept.</p>
+    <div id="abAvail" class="muted"></div>
+    <div class="row">
+      <label>From <input id="abFrom" type="number" min="1" class="num" placeholder="first"></label>
+      <label>To <input id="abTo" type="number" min="1" class="num" placeholder="last"></label>
+      <label>Chapters per file <input id="abPer" type="number" min="1" value="100" class="num"></label>
+    </div>
+    <div class="row">
+      <label title="This book's setting, the same as in the Listen tab"><input id="abOrig" type="checkbox"> Read the original text (no polishing)</label>
+      <label id="abFillL"><input id="abFill" type="checkbox"> Use the original text for chapters not polished yet</label>
+    </div>
+    <div id="abVoice" class="muted" style="margin:4px 0"></div>
+    <div class="row"><button id="abStart" class="primary">Export audiobook</button> <button id="abStop" style="display:none">Stop</button> <button id="abOpen">Open folder</button> <button id="abPlayer">&#9654; Player</button></div>
+    <div id="abProg" style="margin:8px 0"></div>
+    <div id="abFolder" class="muted" style="font-size:.9em"></div>
+    <div id="abFiles" class="muted" style="margin-top:6px"></div>
   </div>
   <div class="card"><h3>Exported files</h3><div id="exports" class="muted">None yet.</div></div>
 </div>
@@ -993,36 +1031,120 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
 })();
 </script>
 <script id="upd-script">
-/* 1.3.7: update indicator in the top bar */
+/* 1.4.0: Update button (always there; blue and pulsing when an update exists) and the Updates window */
 (function () {
-  var U = { latest: "" };
-  function show(j) {
+  var U = { st: null };
+  function render(j) {
+    if (!j) return;
+    U.st = j;
     var b = $("updBtn");
-    if (j && j.available && j.latest) {
-      U.latest = j.latest;
-      b.textContent = "Update to " + j.latest;
-      b.title = "Novel Polisher " + j.latest + " is available (you have " + (j.current || "?") + ")." + ((j.notes || []).length ? "\n- " + j.notes.join("\n- ") : "") + "\nClick to install it; the app closes and starts again by itself.";
-      b.style.display = "";
-    } else if (!j || !j.available) {
-      b.style.display = "none";
-    }
+    b.classList.toggle("avail", !!(j.available && j.latest));
+    b.textContent = j.available && j.latest ? "Update to " + j.latest : "Update";
+    $("updCur").textContent = j.current || "?";
+    $("updLatest").textContent = j.latest || "?";
+    var s = $("updState");
+    if (j.error && !j.latest) { s.style.color = "#f88"; s.textContent = "Could not check: " + j.error; }
+    else if (j.available) { s.style.color = "#8bf"; s.textContent = "A new version is ready to install."; }
+    else if (j.latest) { s.style.color = "#7d7"; s.textContent = "You have the newest version."; }
+    else { s.style.color = ""; s.textContent = "Not checked yet."; }
+    if (j.error && j.latest) { s.textContent += "  (last check failed: " + j.error + ")"; }
+    var notes = j.notes || [];
+    $("updNotesWrap").style.display = notes.length && j.available ? "" : "none";
+    $("updNotes").innerHTML = notes.map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("");
+    if (document.activeElement !== $("updEvery")) $("updEvery").value = j.check_every || "3h";
+    var now = $("updNow");
+    now.style.display = j.available ? "" : "none";
+    now.disabled = !!(j.job_running || j.installing || !j.launcher);
+    $("updJob").textContent = !j.available ? "" : (!j.launcher ? "The updater was not found next to the app, so start Novel Polisher with the launcher to update." :
+      (j.job_running ? "Polishing, glossary review or an audiobook export is running. Stop it first, then click Update now." : "Novel Polisher closes, updates and starts again by itself."));
+    $("updChecked").textContent = j.checked ? "Last checked: " + j.checked : "";
   }
-  function poll() { fetch("/api/update/status").then(function (r) { return r.json(); }).then(show).catch(function () {}); }
-  $("updBtn").onclick = function () {
-    fetch("/api/update/status").then(function (r) { return r.json(); }).then(function (j) {
-      if (!j.launcher) { banner("The updater was not found, so the update cannot start from here. Start Novel Polisher with the launcher instead."); return; }
-      var msg = "Update to " + U.latest + " now? Novel Polisher will close and start again by itself.";
-      var stop = false;
-      if (j.job_running) { msg = "A job is running (polishing or glossary review). Stop it and update to " + U.latest + " now? Novel Polisher will close and start again by itself."; stop = true; }
-      if (!confirm(msg)) return;
-      $("updBtn").disabled = true;
-      api("POST", "/api/update/install", { stop_jobs: stop }).then(function () {
-        document.body.innerHTML = "<div style='padding:40px;font-size:18px'>Updating to " + esc(U.latest) + " ...<br><br>Novel Polisher closes now. The launcher opens in the browser, installs the update and starts Novel Polisher again.</div>";
-      }).catch(function (e) { $("updBtn").disabled = false; banner(e.message); });
-    }).catch(function (e) { banner(e.message); });
+  function poll(check) { fetch("/api/update/status" + (check ? "?check=1" : "")).then(function (r) { return r.json(); }).then(render).catch(function () {}); }
+  function openWin() { $("updModal").style.display = "flex"; poll(false); }
+  $("updBtn").onclick = openWin;
+  $("updClose").onclick = function () { $("updModal").style.display = "none"; };
+  $("updModal").addEventListener("click", function (e) { if (e.target === $("updModal")) $("updModal").style.display = "none"; });
+  $("updCheck").onclick = function () {
+    var b = this; b.disabled = true; $("updState").textContent = "Checking...";
+    api("POST", "/api/update/check", {}).then(render).catch(function (e) { $("updState").textContent = e.message; }).then(function () { b.disabled = false; });
   };
-  setTimeout(poll, 4000);
-  setInterval(poll, 5 * 60 * 1000);
+  $("updEvery").onchange = function () { api("POST", "/api/update/settings", { check_every: this.value }).then(render).catch(function (e) { banner(e.message); }); };
+  $("updNow").onclick = function () {
+    var j = U.st || {};
+    if (!j.available || j.job_running) return;
+    $("updNow").disabled = true;
+    api("POST", "/api/update/install", { stop_jobs: false }).then(function () {
+      document.body.innerHTML = "<div style='padding:40px;font-size:18px'>Updating to " + esc(j.latest) + " ...<br><br>Novel Polisher closes now. The launcher opens in the browser, installs the update and starts Novel Polisher again.</div>";
+    }).catch(function (e) { $("updNow").disabled = false; $("updJob").textContent = e.message; poll(false); });
+  };
+  $("playerBtn").onclick = function () {
+    api("POST", "/api/player/open_window", {}).then(function (j) { if (!j.ok) window.open("/player", "npplayer", "width=480,height=820"); })
+      .catch(function () { window.open("/player", "npplayer", "width=480,height=820"); });
+  };
+  setTimeout(function () { poll(true); }, 1500);       // page load: the server checks at most once per 10 minutes
+  setInterval(function () { poll(false); }, 60 * 1000);
+})();
+</script>
+<script id="ab-script">
+/* 1.4.0: Export audiobook (Export tab) */
+(function () {
+  var A = { t: null, slug: "" };
+  function cur() { return S.slug || ""; }
+  function fmtEta(s) { if (s == null || s <= 0) return ""; var h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return " - about " + (h ? h + " h " : "") + m + " min left"; }
+  function render(j) {
+    var av = j.available || {};
+    $("abAvail").textContent = av.ok ? (av.ffmpeg ? "" : "The first export downloads ffmpeg (about " + av.ffmpeg_download_mb + " MB, one time only) to make the audio files.") : (av.error || "");
+    $("abAvail").style.color = av.ok ? "" : "#f88";
+    $("abStart").disabled = !av.ok || j.running;
+    $("abStop").style.display = j.running ? "" : "none";
+    if (document.activeElement !== $("abOrig")) $("abOrig").checked = !!j.original;
+    $("abFillL").style.display = j.original ? "none" : "";
+    $("abOrig").disabled = $("abFill").disabled = !av.ok;
+    var L = j.listen;
+    $("abVoice").textContent = L ? "Voice " + L.voice + ", speed " + L.speed + ", pause " + L.pause + " s" + (L.auto_names ? ", automatic names on" : "") + " (change these in the Listen tab)" : "";
+    var p = $("abProg"), other = j.running && !j.mine;
+    if (other) p.textContent = "An audiobook export is running for another book.";
+    else if (j.slug === cur() && j.phase) {
+      var t = "";
+      if (j.phase === "ffmpeg") t = "Downloading ffmpeg... " + Math.round((j.dl_bytes || 0) / 1048576) + " of " + Math.round((j.dl_total || 0) / 1048576) + " MB";
+      else if (j.running) t = j.done + " of " + j.total + " chapters" + fmtEta(j.eta_seconds) + ". " + (j.message || "");
+      else t = j.message || "";
+      p.textContent = t;
+      p.style.color = j.phase === "error" ? "#f88" : (j.phase === "done" ? "#7d7" : "");
+    } else p.textContent = "";
+    $("abFolder").textContent = j.folder ? "Folder: " + j.folder : "";
+    var f = j.files || [];
+    $("abFiles").innerHTML = f.length ? f.map(function (x) { return esc(x.file) + " <span class='muted'>(" + (x.size / 1048576).toFixed(0) + " MB" + (x.seconds ? ", " + (x.seconds / 3600).toFixed(1) + " h" : "") + ")</span>"; }).join("<br>") : "No audiobook files yet.";
+    clearTimeout(A.t);
+    if (j.running) A.t = setTimeout(load, 2000);
+  }
+  function load() {
+    if (!cur()) return;
+    api("GET", "/api/projects/" + encodeURIComponent(cur()) + "/audiobook").then(render).catch(function () {});
+  }
+  function start(allow) {
+    var body = { from: parseInt($("abFrom").value) || null, to: parseInt($("abTo").value) || null, per_vol: parseInt($("abPer").value) || 100, allow_download: !!allow, fill: $("abFill").checked };
+    fetch("/api/projects/" + encodeURIComponent(cur()) + "/audiobook/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); }).then(function (j) {
+        if (j.ffmpeg_needed) {
+          if (confirm("To make audiobook files, Novel Polisher needs a helper program (ffmpeg). Download it now? About " + j.download_mb + " MB, one time only.")) start(true);
+          return;
+        }
+        if (!j.ok) { banner(j.error || "Could not start the audiobook export"); return; }
+        render(j);
+      }).catch(function (e) { banner(e.message); });
+  }
+  $("abStart").onclick = function () { if (cur()) start(false); };
+  $("abOrig").onchange = function () {
+    if (!cur()) return;
+    api("POST", "/api/projects/" + encodeURIComponent(cur()) + "/listen/source", { original: this.checked }).then(function () { load(); if (window.NPListenReload) window.NPListenReload(); }).catch(function (e) { banner(e.message); });
+  };
+  $("abStop").onclick = function () { api("POST", "/api/audiobook/stop", {}).then(load).catch(function (e) { banner(e.message); }); };
+  $("abOpen").onclick = function () { if (cur()) api("POST", "/api/projects/" + encodeURIComponent(cur()) + "/audiobook/open_folder", {}).catch(function (e) { banner(e.message); }); };
+  $("abPlayer").onclick = function () { $("playerBtn").click(); };
+  document.querySelectorAll('.tab[data-tab="export-page"]').forEach(function (t) { t.addEventListener("click", function () { setTimeout(load, 100); }); });
+  $("project").addEventListener("change", function () { setTimeout(load, 800); });
+  setTimeout(load, 2000);
 })();
 </script>
 <script id="lan-script">

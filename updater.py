@@ -26,7 +26,7 @@ Started by update_and_run.bat. On start it:
      and merges prompts.json so your own prompt edits are kept,
   4. starts Novel Polisher (app.py) the same way run.bat does.
 
-Never touched: projects/, uploads/, exports/, tts_models/, listen_env/, _backups/, update_settings.json.
+Never touched: projects/, uploads/, exports/, tts_models/, tools/, listen_env/, _backups/, update_settings.json.
 
 Options (for testing):  --dry-run   show what would happen, change nothing, do not start the app
                         --from-zip FILE   use a local release zip instead of downloading
@@ -91,7 +91,7 @@ DEFAULT_SETTINGS = {
 }
 
 # Folders and files the updater never writes to or deletes.
-PROTECTED_DIRS = {"projects", "uploads", "exports", "tts_models", "listen_env", "_backups", "_update_base",
+PROTECTED_DIRS = {"projects", "uploads", "exports", "tts_models", "tools", "listen_env", "_backups", "_update_base",
                   "_staging", "updates", ".git", "__pycache__", ".venv", "venv", "env"}
 PROTECTED_FILES = {"update_settings.json", "updater.log", "push_to_github.bat"}
 MERGED_FILES = {"prompts.json"}     # merged, not replaced

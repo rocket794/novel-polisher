@@ -461,20 +461,63 @@ CARRIER = "This is %s. Then %s's voice said hello."
 _SKIP_SPEECH = re.compile(r"^[\W_]*$")
 
 
-def done_chapters(slug):
+def use_original(slug):
+    """1.4.0: per-book setting "Read the original text (no polishing)" (project settings: listen_original)."""
     proj = P.load_project(slug) or {}
-    return [{"num": int(c["num"]), "title": c.get("polished_title") or c.get("title") or ("Chapter %s" % c["num"])}
-            for c in proj.get("chapters", []) if c.get("status") == "done"]
+    return bool((proj.get("settings") or {}).get("listen_original"))
 
 
-def chapter_paras(slug, num):
+def set_original(slug, on):
+    P.update_settings(slug, {"listen_original": bool(on)})
+    return use_original(slug)
+
+
+def _source_of(ch, mode):
+    """"polished" / "original" for one chapter, or None when it cannot be read in this mode."""
+    if mode == "original":
+        return "original"
+    if ch.get("status") == "done":
+        return "polished"
+    return "original" if mode == "fill" else None
+
+
+def _mode(slug, mode=None):
+    """mode: "original" (all chapters, original text), "polished" (polished chapters only, the old behaviour) or
+    "fill" (polished text where there is one, else the original - offered by Export audiobook). Default: the setting."""
+    if mode in ("original", "polished", "fill"):
+        return mode
+    return "original" if use_original(slug) else "polished"
+
+
+def _title_of(ch, src):
+    if src == "polished":
+        return ch.get("polished_title") or ch.get("title") or ("Chapter %s" % ch["num"])
+    return ch.get("title") or ("Chapter %s" % ch["num"])
+
+
+def done_chapters(slug, mode=None):
+    """The chapters that can be read aloud: polished ones, or (1.4.0, original-text mode) every chapter."""
+    mode = _mode(slug, mode)
+    proj = P.load_project(slug) or {}
+    out = []
+    for c in proj.get("chapters", []):
+        src = _source_of(c, mode)
+        if src:
+            out.append({"num": int(c["num"]), "title": _title_of(c, src), "source": src})
+    return out
+
+
+def chapter_paras(slug, num, mode=None):
+    mode = _mode(slug, mode)
     proj = P.load_project(slug) or {}
     ch = next((c for c in proj.get("chapters", []) if int(c["num"]) == int(num)), None)
-    if not ch or ch.get("status") != "done":
+    src = _source_of(ch, mode) if ch else None
+    if not src:
         raise KeyError(num)
-    title = ch.get("polished_title") or ch.get("title") or ""
+    title = (ch.get("polished_title") or ch.get("title") or "") if src == "polished" else (ch.get("title") or "")
     head = "Chapter %d. %s" % (int(num), title) if title else "Chapter %d" % int(num)
-    paras = [head] + P.split_paragraphs(P.read_text(P.pol_path(slug, num)))
+    path = P.pol_path(slug, num) if src == "polished" else P.src_path(slug, num)
+    paras = [head] + P.split_paragraphs(P.read_text(path))
     return title, paras
 
 
@@ -550,7 +593,18 @@ def api_status():
 @bp.get("/api/projects/<slug>/listen")
 def api_overview(slug):
     _slug_ok(slug)
-    return jsonify({"chapters": done_chapters(slug), "state": load_state(slug), "engine": engine_status()})
+    return jsonify({"chapters": done_chapters(slug), "state": load_state(slug), "engine": engine_status(),
+                    "original": use_original(slug)})
+
+
+@bp.post("/api/projects/<slug>/listen/source")
+def api_source(slug):
+    """1.4.0: turn "Read the original text (no polishing)" on or off for this book."""
+    _slug_ok(slug)
+    d = request.get_json(silent=True) or {}
+    on = set_original(slug, bool(d.get("original")))
+    P.log_event("listen: %s reads the %s text" % (slug, "original" if on else "polished"))
+    return jsonify({"ok": True, "original": on, "chapters": done_chapters(slug)})
 
 
 @bp.post("/api/projects/<slug>/listen/state")
@@ -565,7 +619,7 @@ def api_chapter(slug, num):
     try:
         title, paras = chapter_paras(slug, num)
     except KeyError:
-        return jsonify({"ok": False, "error": "chapter %d is not polished yet" % num}), 404
+        return jsonify({"ok": False, "error": "chapter %d is not polished yet (turn on \"Read the original text\" to hear it unpolished)" % num}), 404
     return jsonify({"ok": True, "num": num, "title": title, "paras": paras})
 
 

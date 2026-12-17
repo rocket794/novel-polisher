@@ -12,6 +12,8 @@ import glossary_review as GR
 import update_check as UC
 import lan_logs as LAN
 import listen
+import audiobook as AB
+import player
 
 app = Flask(__name__, template_folder=str(P.APP_DIR / "templates"))
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
@@ -22,6 +24,7 @@ except Exception:
     pass
 
 listen.register(app)  # Listen tab (text-to-speech)
+player.register(app)  # 1.4.0: audiobook player (/player, Listen on phone)
 
 
 def err(msg, code=400):
@@ -335,20 +338,40 @@ def api_review_start_ollama(slug):
 
 @app.get("/api/update/status")
 def api_update_status():
-    if request.args.get("check") == "1":
-        return jsonify(dict(UC.check(), ok=True))
+    if request.args.get("check") == "1":          # 1.4.0: page load - throttled to once per 10 minutes
+        return jsonify(dict(UC.maybe_check(), ok=True))
+    return jsonify(dict(UC.status(), ok=True))
+
+
+@app.post("/api/update/check")
+def api_update_check_now():
+    P.log_event("update window: Check now")
+    return jsonify(dict(UC.check(), ok=True))
+
+
+@app.post("/api/update/settings")
+def api_update_settings():
+    d = request.get_json(silent=True) or {}
+    try:
+        key = UC.save_check_every(d.get("check_every"))
+    except (ValueError, OSError) as e:
+        return err(e, 400)
+    P.log_event("update window: check interval set to %s" % key)
     return jsonify(dict(UC.status(), ok=True))
 
 
 @app.post("/api/update/install")
 def api_update_install():
     d = request.get_json(silent=True) or {}
-    if (P.JOB.get("running") or GR.REVIEW.get("running")) and not d.get("stop_jobs"):
+    ab_running = bool(AB.JOB.get("running"))
+    if (P.JOB.get("running") or GR.REVIEW.get("running") or ab_running) and not d.get("stop_jobs"):
         return jsonify({"ok": False, "job_running": True, "error": "a job is running"}), 409
     if P.JOB.get("running"):
         P.stop_job()
     if GR.REVIEW.get("running"):
         GR.stop()
+    if ab_running:
+        AB.stop()
     P.log_event("update button: starting the updater")
     try:
         kind = UC.launch_updater()
@@ -358,7 +381,7 @@ def api_update_install():
     def quit_later():
         time.sleep(0.8)          # let the reply reach the browser first
         t0 = time.time()
-        while (P.JOB.get("running") or GR.REVIEW.get("running")) and time.time() - t0 < 30:
+        while (P.JOB.get("running") or GR.REVIEW.get("running") or AB.JOB.get("running")) and time.time() - t0 < 30:
             time.sleep(0.5)
         try:
             import desktop_entry
@@ -367,6 +390,45 @@ def api_update_install():
             os._exit(0)
     threading.Thread(target=quit_later, name="update-quit", daemon=True).start()
     return jsonify({"ok": True, "launcher": kind})
+
+
+# ---------------------------------------------------------------- 1.4.0: Export audiobook
+@app.get("/api/projects/<slug>/audiobook")
+def api_audiobook_status(slug):
+    _proj_or_404(slug)
+    return jsonify(dict(AB.status(slug), ok=True))
+
+
+@app.post("/api/projects/<slug>/audiobook/start")
+def api_audiobook_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    try:
+        st = AB.start(slug, d.get("from") or None, d.get("to") or None, d.get("per_vol") or AB.PER_VOL_DEFAULT,
+                      allow_download=bool(d.get("allow_download")), fill=bool(d.get("fill")))
+    except RuntimeError as e:
+        if str(e) == "ffmpeg_needed":
+            return jsonify({"ok": False, "ffmpeg_needed": True, "download_mb": AB.FFMPEG_ZIP_SIZE // (1024 * 1024),
+                            "error": "ffmpeg is needed"}), 409
+        return err(e, 409)
+    except (TypeError, ValueError) as e:
+        return err(e, 400)
+    return jsonify(dict(st, ok=True))
+
+
+@app.post("/api/audiobook/stop")
+def api_audiobook_stop():
+    AB.stop()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/projects/<slug>/audiobook/open_folder")
+def api_audiobook_open(slug):
+    _proj_or_404(slug)
+    try:
+        return jsonify({"ok": True, "folder": AB.open_folder(slug)})
+    except OSError as e:
+        return err(e, 500)
 
 
 @app.post("/api/projects/<slug>/export")

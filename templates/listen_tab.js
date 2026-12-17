@@ -9,7 +9,7 @@
   var page = $("listen-page");
   if (!page) return;
   page.innerHTML =
-    "<div class='list'><div class='head'><input id='lsSearch' placeholder='Search polished chapters'></div><div id='lsList'></div>" +
+    "<div class='list'><div class='head'><input id='lsSearch' placeholder='Search chapters'></div><div id='lsList'></div>" +
     "<div class='muted' id='lsCount' style='padding:6px 10px;font-size:12px'></div></div>" +
     "<div class='lsr'><div class='ctl'>" +
     "<button id='lsPlay'>&#9654; Play</button>" +
@@ -19,6 +19,7 @@
     "<label>Speed <input id='lsSpeed' type='range' min='0.6' max='1.6' step='0.05'> <span id='lsSpeedV'></span></label>" +
     "<label>Volume <input id='lsVol' type='range' min='0' max='1' step='0.05'></label>" +
     "<label title='Extra wait after each paragraph before the next one starts'>Pause between sentences <input id='lsPause' type='range' min='0' max='1.5' step='0.05'> <span id='lsPauseV'></span></label>" +
+    "<label title='For this book: read every chapter from the original text, polished or not (1.4.0)'><input type='checkbox' id='lsOrig'> Read the original text (no polishing)</label>" +
     "<button id='lsPronBtn'>Name pronunciation</button></div>" +
     "<div id='lsPron'><div class='muted' style='margin-bottom:6px'>How names are spoken. This only changes the speech, never the chapter text. " +
     "Type the name as it is written in the book, then how it should sound. <b>Try</b> saves your changes and speaks the name inside a short sentence, the way the reader will say it. " +
@@ -132,8 +133,8 @@
     var last = L.state && L.state.ch;
     $("lsList").innerHTML = L.chapters.filter(function (c) { return !q || (c.num + " " + c.title).toLowerCase().indexOf(q) >= 0; }).map(function (c) {
       return "<div class='ch lsch" + (c.num === L.ch ? " sel" : "") + (c.num === last ? " last" : "") + "' data-n='" + c.num + "'><span class='n'>" + c.num + "</span><span class='t'>" + esc(c.title) + "</span></div>";
-    }).join("") || "<div class='muted' style='padding:10px'>No polished chapters yet.</div>";
-    $("lsCount").textContent = L.chapters.length + " polished chapter(s)";
+    }).join("") || "<div class='muted' style='padding:10px'>" + (L.original ? "No chapters." : "No polished chapters yet.") + "</div>";
+    $("lsCount").textContent = L.chapters.length + (L.original ? " chapter(s), original text" : " polished chapter(s)");
   }
   function renderText() {
     $("lsText").innerHTML = L.paras.map(function (p, k) { return "<p data-i='" + k + "' class='" + (k === 0 ? "head" : "") + "'>" + esc(p) + "</p>"; }).join("");
@@ -202,7 +203,7 @@
   function advance() {
     if (L.i + 1 < L.paras.length) { L.i++; playCurrent(); return; }
     var nx = nextChNum(L.ch);
-    if (nx == null) { setPlaying(false); info("That was the last polished chapter. New chapters appear here as soon as they are polished."); return; }
+    if (nx == null) { setPlaying(false); info(L.original ? "That was the last chapter." : "That was the last polished chapter. New chapters appear here as soon as they are polished."); return; }
     openCh(nx, 0, true);
   }
   function setPlaying(on) {
@@ -226,6 +227,7 @@
     if (!L.slug) return Promise.resolve();
     return jget("/api/projects/" + encodeURIComponent(L.slug) + "/listen").then(function (j) {
       L.chapters = j.chapters || [];
+      L.original = !!j.original; $("lsOrig").checked = L.original;
       if (!L.state) {
         L.state = j.state;
         $("lsVoice").value = L.state.voice; $("lsSpeed").value = L.state.speed; $("lsSpeedV").textContent = L.state.speed + "x";
@@ -257,6 +259,22 @@
   }
 
   // ---- controls
+  // 1.4.0: per-book "Read the original text (no polishing)"; reopens the same chapter from the other text
+  function reloadSource() {
+    if (!L.slug) return;
+    var keep = L.ch, wasPlaying = L.playing;
+    setPlaying(false); dropCache(); L.chCache = {};
+    refreshList().then(function () {
+      var n = keep != null && idxOf(keep) >= 0 ? keep : (L.chapters[0] ? L.chapters[0].num : null);
+      if (n != null) openCh(n, 0, wasPlaying);
+      else { L.ch = null; L.paras = []; $("lsText").innerHTML = ""; info("No polished chapters yet. Turn on \"Read the original text\" to hear the book unpolished."); }
+    }).catch(function (e) { info(e.message); });
+  }
+  window.NPListenReload = reloadSource;
+  $("lsOrig").onchange = function () {
+    if (!L.slug) { this.checked = false; return; }
+    jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/source", { original: this.checked }).then(reloadSource).catch(function (e) { info(e.message); });
+  };
   $("lsPlay").onclick = function () {
     if (!L.slug || L.ch == null) return;
     if (L.playing) { setPlaying(false); mark(false); saveState(); return; }

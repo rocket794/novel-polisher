@@ -11,7 +11,7 @@ $Help  = Join-Path $Pkg "helpers"
 New-Item -ItemType Directory -Force -Path $Src, $Out, $Work | Out-Null
 
 # 1. refresh private copies of the sources (live files are only READ)
-foreach ($f in "app.py","polisher.py","epub_io.py","wordcheck.py","glossary_review.py","update_check.py","lan_logs.py","desktop_entry.py") { Copy-Item (Join-Path $Live $f) (Join-Path $Src $f) -Force }
+foreach ($f in "app.py","polisher.py","epub_io.py","wordcheck.py","glossary_review.py","update_check.py","lan_logs.py","audiobook.py","player.py","desktop_entry.py") { Copy-Item (Join-Path $Live $f) (Join-Path $Src $f) -Force }
 if (Test-Path (Join-Path $Src "templates")) { Remove-Item (Join-Path $Src "templates") -Recurse -Force }
 Copy-Item (Join-Path $Live "templates") (Join-Path $Src "templates") -Recurse -Force
 

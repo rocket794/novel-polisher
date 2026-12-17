@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audiobook player - Novel Polisher</title>
+<style>
+:root { --bg:#111317; --panel:#1a1d23; --panel2:#22262e; --line:#2e333d; --text:#e4e6eb; --dim:#9aa1ad; --acc:#7aa2ff; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:16px/1.4 "Segoe UI", system-ui, sans-serif; }
+header { padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+header h1 { font-size:17px; margin:0; flex:1; }
+button, select, input { font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+button { cursor:pointer; }
+button.big { font-size:22px; min-width:64px; padding:8px 12px; }
+button.play { background:#2f4f9e; border-color:#3f63bf; min-width:86px; }
+main { padding:12px 14px; max-width:720px; margin:0 auto; }
+.muted { color:var(--dim); }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:12px; }
+.books div.b { padding:10px; border-bottom:1px solid var(--line); cursor:pointer; }
+.books div.b:hover { background:var(--panel2); }
+.now { display:flex; gap:12px; align-items:center; }
+.now img { width:84px; height:84px; object-fit:cover; border-radius:6px; background:var(--panel2); }
+.ctl { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin:10px 0; }
+.bar { display:flex; gap:8px; align-items:center; }
+.bar input[type=range] { flex:1; }
+.chs { max-height:45vh; overflow:auto; }
+.chs .v { padding:6px 8px; background:var(--panel2); border-radius:6px; margin-top:6px; cursor:pointer; }
+.chs .c { padding:6px 10px; border-bottom:1px solid var(--line); cursor:pointer; }
+.chs .c.on { color:#fff; background:#2f4f9e; border-radius:4px; }
+.row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:6px 0; }
+#qr svg, #qr img { background:#fff; padding:6px; border-radius:6px; }
+.err { color:#f88; }
+</style>
+</head>
+<body>
+{% if login %}
+<main><div class="card" style="margin-top:12vh">
+  <h2 style="margin-top:0">Audiobook player</h2>
+  <p>Type the PIN shown in the player on the PC.</p>
+  <form method="post" action="/login"><input name="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="6" style="font-size:24px;width:7em;letter-spacing:4px"> <button class="play">Open</button></form>
+  {% if msg %}<p class="err">{{ msg }}</p>{% endif %}
+</div></main>
+{% else %}
+<header><h1>&#127911; Audiobook player</h1><button id="libBtn">Books</button></header>
+<main>
+  <div id="lib" class="card"><div class="muted" style="margin-bottom:6px">Choose a book</div><div id="books" class="books">Loading...</div>
+    {% if not phone %}
+    <div class="row" style="margin-top:10px"><input id="addPath" placeholder="Add another folder with .m4b files, e.g. D:\Audiobooks\Book" style="flex:1;min-width:14em"> <button id="addBtn">Add folder</button></div>
+    <div class="muted" style="font-size:.9em">Or drop an .m4b file on this window to play it (its place is remembered on this PC only).</div>
+    <div id="folders" class="muted" style="font-size:.9em"></div>
+    {% endif %}
+  </div>
+  <div id="pl" class="card" style="display:none">
+    <div class="now"><img id="cover" alt="" style="display:none"><div><div id="bTitle" style="font-weight:600"></div><div id="cTitle" class="muted"></div><div id="vTitle" class="muted" style="font-size:.85em"></div></div></div>
+    <div class="bar" style="margin-top:10px"><span id="tNow" class="muted">0:00</span><input id="seek" type="range" min="0" max="1000" value="0"><span id="tLen" class="muted">0:00</span></div>
+    <div class="ctl">
+      <button id="prevCh" class="big" title="Previous chapter">&#9198;</button>
+      <button id="back" class="big" title="Back 30 seconds">-30</button>
+      <button id="play" class="big play">&#9654;</button>
+      <button id="fwd" class="big" title="Forward 30 seconds">+30</button>
+      <button id="nextCh" class="big" title="Next chapter">&#9197;</button>
+    </div>
+    <div class="row" style="justify-content:center">
+      <label>Speed <select id="speed"><option>0.75</option><option>0.9</option><option selected>1</option><option>1.1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option></select></label>
+      <label class="bar" style="min-width:12em">Volume <input id="vol" type="range" min="0" max="1" step="0.05" value="1"></label>
+    </div>
+    <div id="sync" class="muted" style="font-size:.85em;text-align:center"></div>
+    <div id="chs" class="chs"></div>
+  </div>
+  {% if not phone %}
+  <div class="card">
+    <label><input type="checkbox" id="phoneOn"> Listen on phone (home network)</label>
+    <div id="phoneInfo" class="muted" style="margin-top:6px"></div>
+    <div id="qr" style="margin-top:8px"></div>
+  </div>
+  {% endif %}
+  <audio id="au" preload="metadata"></audio>
+</main>
+<script src="/player/static/qrcode.js"></script>
+<script>
+(function () {
+  var PHONE = {{ 'true' if phone else 'false' }};
+  var P = { books: [], book: null, vol: 0, local: null, saveT: 0, lastSave: 0, client: localStorage.getItem("np_client") || "" };
+  if (!P.client) { P.client = Math.random().toString(36).slice(2); localStorage.setItem("np_client", P.client); }
+  var au = document.getElementById("au");
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+  function fmt(s) { s = Math.max(0, Math.floor(s || 0)); var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (x < 10 ? "0" : "") + x; }
+  function api(method, url, body) {
+    return fetch(url, { method: method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined })
+      .then(function (r) { if (r.status === 401) { location.href = "/login"; throw new Error("PIN needed"); } return r.json(); });
+  }
+  function vols() { return P.book ? P.book.volumes : []; }
+  function chapters() { var v = vols()[P.vol]; return v ? v.chapters : []; }
+  function curCh() { var t = au.currentTime, c = chapters(), k = -1; for (var i = 0; i < c.length; i++) if (c[i].start <= t + 0.3) k = i; return k; }
+
+  function loadLib() {
+    return api("GET", "/api/player/library").then(function (j) {
+      P.books = j.books || [];
+      $("books").innerHTML = P.books.map(function (b, i) {
+        var n = b.volumes.length, pos = b.position;
+        return "<div class='b' data-i='" + i + "'><b>" + esc(b.title) + "</b>" + (b.author ? " <span class='muted'>" + esc(b.author) + "</span>" : "") +
+          "<div class='muted' style='font-size:.85em'>" + n + " file(s)" + (pos ? " - continue at file " + (pos.vol + 1) + ", " + fmt(pos.t) : "") + "</div></div>";
+      }).join("") || "<div class='muted'>No audiobooks yet. Make one with Export audiobook on the Export tab.</div>";
+      Array.prototype.forEach.call(document.querySelectorAll("#books .b"), function (el) { el.onclick = function () { openBook(P.books[+el.dataset.i]); }; });
+      var last = localStorage.getItem("np_player_book");
+      if (!P.book && last) { var b = P.books.filter(function (x) { return x.id === last; })[0]; if (b) openBook(b); }
+    });
+  }
+  function openBook(b) {
+    P.local = null; P.book = b; localStorage.setItem("np_player_book", b.id);
+    $("lib").style.display = "none"; $("pl").style.display = "";
+    $("bTitle").textContent = b.title;
+    var img = $("cover"); if (b.cover) { img.src = "/api/player/cover/" + encodeURIComponent(b.id); img.style.display = ""; } else img.style.display = "none";
+    var pos = b.position || { vol: 0, t: 0 };
+    if (pos.speed) $("speed").value = String(pos.speed);
+    loadVol(Math.min(pos.vol || 0, b.volumes.length - 1), pos.t || 0, false);
+  }
+  function loadVol(i, t, play) {
+    P.vol = i;
+    var v = vols()[i];
+    au.src = P.local ? P.local : "/api/player/audio/" + encodeURIComponent(P.book.id) + "/" + i;
+    au.playbackRate = parseFloat($("speed").value) || 1;
+    $("vTitle").textContent = v ? v.label + (vols().length > 1 ? "  (file " + (i + 1) + " of " + vols().length + ")" : "") : "";
+    var go = function () { au.removeEventListener("loadedmetadata", go); if (t) au.currentTime = Math.min(t, (au.duration || t + 1) - 0.5); au.playbackRate = parseFloat($("speed").value) || 1; if (play) au.play(); renderChs(); };
+    au.addEventListener("loadedmetadata", go);
+    renderChs(); media();
+  }
+  function renderChs() {
+    var html = "";
+    vols().forEach(function (v, vi) {
+      html += "<div class='v' data-v='" + vi + "'>" + esc(v.label) + "</div>";
+      if (vi === P.vol) html += v.chapters.map(function (c, ci) { return "<div class='c' data-v='" + vi + "' data-c='" + ci + "'>" + esc(c.title) + " <span class='muted'>" + fmt(c.start) + "</span></div>"; }).join("");
+    });
+    $("chs").innerHTML = html;
+    Array.prototype.forEach.call(document.querySelectorAll("#chs .v"), function (el) { el.onclick = function () { var vi = +el.dataset.v; if (vi !== P.vol) loadVol(vi, 0, !au.paused); }; });
+    Array.prototype.forEach.call(document.querySelectorAll("#chs .c"), function (el) { el.onclick = function () { au.currentTime = chapters()[+el.dataset.c].start; if (au.paused) au.play(); }; });
+    markCh(true);
+  }
+  function markCh(scroll) {
+    var k = curCh(), c = chapters();
+    $("cTitle").textContent = k >= 0 ? c[k].title : "";
+    Array.prototype.forEach.call(document.querySelectorAll("#chs .c"), function (el) {
+      var on = +el.dataset.c === k; if (on !== el.classList.contains("on")) { el.classList.toggle("on", on); if (on && scroll) el.scrollIntoView({ block: "nearest" }); }
+    });
+  }
+  function save(force) {
+    if (!P.book || P.local) { if (P.local) localStorage.setItem("np_local_" + P.localName, String(au.currentTime)); return; }
+    var now = Date.now(); if (!force && now - P.lastSave < 5000) return;
+    P.lastSave = now;
+    api("POST", "/api/player/position/" + encodeURIComponent(P.book.id), { vol: P.vol, t: au.currentTime, speed: parseFloat($("speed").value) || 1, client: P.client }).catch(function () {});
+  }
+  // 1.4.0 sync: when this player starts again, take the newer place saved by the other device (PC or phone)
+  function syncThenPlay() {
+    if (!P.book || P.local) { au.play(); return; }
+    api("GET", "/api/player/position/" + encodeURIComponent(P.book.id)).then(function (j) {
+      var p = j.position;
+      if (p && p.client !== P.client && (p.vol !== P.vol || Math.abs(p.t - au.currentTime) > 5)) {
+        $("sync").textContent = "Continuing where the " + (p.device === "phone" ? "phone" : "PC") + " stopped.";
+        if (p.vol !== P.vol) { loadVol(p.vol, p.t, true); return; }
+        au.currentTime = p.t;
+      }
+      au.play();
+    }).catch(function () { au.play(); });
+  }
+  function jumpCh(d) {
+    var k = curCh(), c = chapters();
+    if (d < 0 && k >= 0 && au.currentTime - c[k].start > 5) { au.currentTime = c[k].start; return; }
+    var n = k + d;
+    if (n >= 0 && n < c.length) { au.currentTime = c[n].start; return; }
+    if (n < 0 && P.vol > 0) { var pv = vols()[P.vol - 1], pc = pv.chapters; loadVol(P.vol - 1, pc.length ? pc[pc.length - 1].start : 0, !au.paused); return; }
+    if (n >= c.length && P.vol + 1 < vols().length) loadVol(P.vol + 1, 0, !au.paused);
+  }
+  function media() {
+    if (!("mediaSession" in navigator) || !P.book) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: $("cTitle").textContent || P.book.title, artist: P.book.author || "", album: P.book.title,
+        artwork: P.book.cover ? [{ src: "/api/player/cover/" + encodeURIComponent(P.book.id) }] : [] });
+      navigator.mediaSession.setActionHandler("play", function () { syncThenPlay(); });
+      navigator.mediaSession.setActionHandler("pause", function () { au.pause(); });
+      navigator.mediaSession.setActionHandler("seekbackward", function () { au.currentTime = Math.max(0, au.currentTime - 30); });
+      navigator.mediaSession.setActionHandler("seekforward", function () { au.currentTime += 30; });
+      navigator.mediaSession.setActionHandler("previoustrack", function () { jumpCh(-1); });
+      navigator.mediaSession.setActionHandler("nexttrack", function () { jumpCh(1); });
+    } catch (e) {}
+  }
+  $("play").onclick = function () { if (au.paused) syncThenPlay(); else au.pause(); };
+  $("back").onclick = function () { au.currentTime = Math.max(0, au.currentTime - 30); save(true); };
+  $("fwd").onclick = function () { au.currentTime = Math.min(au.duration || 1e9, au.currentTime + 30); save(true); };
+  $("prevCh").onclick = function () { jumpCh(-1); };
+  $("nextCh").onclick = function () { jumpCh(1); };
+  $("speed").onchange = function () { au.playbackRate = parseFloat(this.value) || 1; save(true); };
+  $("vol").value = localStorage.getItem("np_player_vol") || "1"; au.volume = parseFloat($("vol").value);
+  $("vol").oninput = function () { au.volume = parseFloat(this.value); localStorage.setItem("np_player_vol", this.value); };
+  $("seek").oninput = function () { if (au.duration) au.currentTime = au.duration * this.value / 1000; };
+  $("seek").onchange = function () { save(true); };
+  $("libBtn").onclick = function () { var l = $("lib"); l.style.display = l.style.display === "none" ? "" : "none"; if (l.style.display === "") loadLib(); };
+  au.addEventListener("play", function () { $("play").innerHTML = "&#10074;&#10074;"; });
+  au.addEventListener("pause", function () { $("play").innerHTML = "&#9654;"; save(true); });
+  au.addEventListener("timeupdate", function () {
+    $("tNow").textContent = fmt(au.currentTime); $("tLen").textContent = fmt(au.duration);
+    if (document.activeElement !== $("seek") && au.duration) $("seek").value = Math.round(au.currentTime / au.duration * 1000);
+    var before = $("cTitle").textContent; markCh(false); if ($("cTitle").textContent !== before) { markCh(true); media(); }
+    if (!au.paused) save(false);
+  });
+  au.addEventListener("ended", function () { if (!P.local && P.vol + 1 < vols().length) loadVol(P.vol + 1, 0, true); else save(true); });
+  window.addEventListener("pagehide", function () { save(true); });
+
+  if (!PHONE) {
+    // a dropped .m4b file plays right here (no chapters list; place remembered on this PC)
+    document.addEventListener("dragover", function (e) { e.preventDefault(); });
+    document.addEventListener("drop", function (e) {
+      e.preventDefault(); var f = e.dataTransfer.files[0]; if (!f) return;
+      P.local = URL.createObjectURL(f); P.localName = f.name;
+      P.book = { id: "local", title: f.name.replace(/\.m4b$/i, ""), author: "", cover: false, volumes: [{ label: f.name, chapters: [] }] };
+      $("lib").style.display = "none"; $("pl").style.display = ""; $("bTitle").textContent = P.book.title; $("cover").style.display = "none";
+      loadVol(0, parseFloat(localStorage.getItem("np_local_" + f.name) || "0"), false);
+    });
+    $("addBtn").onclick = function () {
+      api("POST", "/api/player/folders", { add: $("addPath").value }).then(function (j) { if (!j.ok) { alert(j.error); return; } $("addPath").value = ""; showFolders(j.folders); loadLib(); });
+    };
+    function showFolders(f) { $("folders").innerHTML = (f || []).map(function (x) { return esc(x) + " <a href='#' data-f='" + esc(x) + "'>remove</a>"; }).join("<br>");
+      Array.prototype.forEach.call(document.querySelectorAll("#folders a"), function (a) { a.onclick = function (e) { e.preventDefault(); api("POST", "/api/player/folders", { remove: a.dataset.f }).then(function (j) { showFolders(j.folders); loadLib(); }); }; }); }
+    api("POST", "/api/player/folders", {}).then(function (j) { showFolders(j.folders); }).catch(function () {});
+    function phone(j) {
+      $("phoneOn").checked = !!j.on;
+      var info = $("phoneInfo"), qr = $("qr"); qr.innerHTML = "";
+      if (j.error) { info.innerHTML = "<span class='err'>" + esc(j.error) + "</span>"; return; }
+      if (!j.running) { info.textContent = "Off. Turn it on to play these audiobooks on a phone that uses the same home Wi-Fi."; return; }
+      var url = (j.urls || [])[0];
+      info.innerHTML = "On the phone, open " + (j.urls || []).map(function (u) { return "<b>" + esc(u) + "</b>"; }).join(" or ") + " and type the PIN <b style='font-size:1.3em;letter-spacing:2px'>" + esc(j.pin) + "</b>, or scan the code. " +
+        "Only phones and PCs on your home network can open it. If Windows asks about the firewall, allow private networks.";
+      if (url && window.qrcode) { var q = qrcode(0, "M"); q.addData(url + "player?pin=" + j.pin); q.make(); qr.innerHTML = q.createSvgTag(5, 2); }
+    }
+    api("GET", "/api/player/phone").then(phone).catch(function () {});
+    $("phoneOn").onchange = function () { api("POST", "/api/player/phone", { on: this.checked }).then(phone).catch(function (e) { alert(e.message); }); };
+  }
+  loadLib().catch(function (e) { $("books").textContent = e.message; });
+})();
+</script>
+{% endif %}
+</body>
+</html>

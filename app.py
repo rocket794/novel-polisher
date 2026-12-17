@@ -211,32 +211,73 @@ def api_glossary(slug):
     return jsonify(P.load_glossary(slug))
 
 
+def _prep_glossary(slug, d):
+    """The glossary the Glossary tab sent, with the program's fields (auto, seen, first_ch, aliases) taken over from the
+    saved one. Call with P._LOCK held."""
+    old = P.load_glossary(slug)
+    oldc = {P._key(c.get("name")): c for c in old["characters"]}
+    oldt = {P._key(t.get("source")): t for t in old["terms"]}
+    d.setdefault("characters", [])
+    d.setdefault("terms", [])
+    for c in d.get("characters", []) or []:
+        if not isinstance(c, dict):
+            continue
+        o = oldc.get(P._key(c.get("name")))
+        if "aliases" in c:                                   # 1.4.3: aliases are edited on the Glossary tab
+            c["aliases"] = P.alias_list(c.get("aliases"), c.get("name"))
+        same = o and all((o.get(k) or "") == (c.get(k) or "") for k in ("name", "gender", "pronouns", "target", "notes"))
+        if same and "aliases" in c:
+            same = [P._key(a) for a in P.alias_list(o.get("aliases") or [], o.get("name"))] == [P._key(a) for a in c["aliases"]]
+        c["auto"] = bool(o and o.get("auto") and same)  # an edited row becomes a user entry the model never overwrites
+        if o:
+            c.setdefault("seen", o.get("seen"))
+            c.setdefault("first_ch", o.get("first_ch"))
+            if o.get("aliases"):
+                c.setdefault("aliases", o.get("aliases"))
+    for t in d.get("terms", []) or []:
+        if not isinstance(t, dict):
+            continue
+        o = oldt.get(P._key(t.get("source")))
+        same = o and all((o.get(k) or "") == (t.get(k) or "") for k in ("source", "target", "notes"))
+        t["auto"] = bool(o and o.get("auto") and same)
+        if o:
+            t.setdefault("seen", o.get("seen"))
+            t.setdefault("first_ch", o.get("first_ch"))
+    return d
+
+
 @app.post("/api/projects/<slug>/glossary")
 def api_glossary_save(slug):
     _proj_or_404(slug)
     d = request.get_json(silent=True) or {}
     with P._LOCK:
-        old = P.load_glossary(slug)
-        oldc = {P._key(c.get("name")): c for c in old["characters"]}
-        oldt = {P._key(t.get("source")): t for t in old["terms"]}
-        for c in d.get("characters", []) or []:
-            o = oldc.get(P._key(c.get("name")))
-            same = o and all((o.get(k) or "") == (c.get(k) or "") for k in ("name", "gender", "pronouns", "target", "notes"))
-            c["auto"] = bool(o and o.get("auto") and same)  # an edited row becomes a user entry the model never overwrites
-            if o:
-                c.setdefault("seen", o.get("seen"))
-                c.setdefault("first_ch", o.get("first_ch"))
-                if o.get("aliases"):
-                    c.setdefault("aliases", o.get("aliases"))
-        for t in d.get("terms", []) or []:
-            o = oldt.get(P._key(t.get("source")))
-            same = o and all((o.get(k) or "") == (t.get(k) or "") for k in ("source", "target", "notes"))
-            t["auto"] = bool(o and o.get("auto") and same)
-            if o:
-                t.setdefault("seen", o.get("seen"))
-                t.setdefault("first_ch", o.get("first_ch"))
-        gl = P.save_glossary(slug, d)
+        gl = P.save_glossary(slug, _prep_glossary(slug, d))
     return jsonify({"ok": True, "glossary": gl})
+
+
+@app.post("/api/projects/<slug>/glossary/merge")
+def api_glossary_merge(slug):
+    """1.4.3 "Merge into...": one character row becomes an alias of another. The rows on screen (sent as "glossary") are
+    saved first, so unsaved edits are kept; glossary.json is backed up before anything changes."""
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    src, dst = str(d.get("source") or "").strip(), str(d.get("target") or "").strip()
+    if not src or not dst:
+        return err("choose the character to merge into", 400)
+    with P._LOCK:
+        if P.JOB.get("running") and P.JOB.get("slug") == slug:
+            return err("a polish job is running on this book; stop it before merging", 409)
+        if GR.REVIEW.get("running") and GR.REVIEW.get("slug") == slug:
+            return err("the glossary review is running on this book; stop it before merging", 409)
+        backup = P.backup_glossary(slug)
+        gl = _prep_glossary(slug, d["glossary"]) if isinstance(d.get("glossary"), dict) else P.load_glossary(slug)
+        try:
+            res = P.merge_character_into(gl, src, dst)
+        except ValueError as e:
+            return err(e, 400)
+        gl = P.save_glossary(slug, gl)
+    res["backup"] = backup
+    return jsonify({"ok": True, "glossary": gl, "result": res})
 
 
 @app.post("/api/projects/<slug>/glossary/clear")

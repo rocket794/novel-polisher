@@ -435,6 +435,173 @@ def _key(s):
     return re.sub(r"\s+", " ", (s or "").strip().lower())
 
 
+# ---------------------------------------------------------------- 1.4.3: aliases (other names of one character)
+# Root cause of the 1,680-entry character list on mum's PC: extraction listed every nickname, short name and title form
+# ("Aran", "Ah Ran", "Miss Murong", "Brother Jiu") as its own character, and the only way to fold one into its character
+# was a review "merge". A character now carries its other names in "aliases": extraction attaches them (aliases /
+# alias_of), the Glossary tab shows and edits them, "Merge into..." moves a row into another character, and the review
+# suggests "Add as alias of X". The polish prompt lists them ("also called"), so the book's wording is never changed.
+MAX_ALIASES = 40
+
+
+def alias_list(v, name=None):
+    """A clean alias list from a list or a comma-separated string: trimmed, at most 60 characters each, no duplicates
+    (case and spacing ignored), and not the character's own name."""
+    if isinstance(v, str):
+        v = v.split(",")
+    if not isinstance(v, (list, tuple)):
+        return []
+    out, have = [], {_key(name)} if name else set()
+    for a in v:
+        a = re.sub(r"\s+", " ", str(a or "")).strip()[:60]
+        if a and _key(a) not in have:
+            have.add(_key(a))
+            out.append(a)
+    return out[:MAX_ALIASES]
+
+
+_TITLE_M = {"mr", "mister", "brother", "uncle", "grandpa", "grandfather", "sir", "lord", "father", "dad", "prince", "king",
+            "emperor", "husband", "master", "gentleman"}
+_TITLE_F = {"mrs", "miss", "ms", "madam", "madame", "sister", "aunt", "auntie", "aunty", "grandma", "grandmother", "granny",
+            "lady", "princess", "queen", "empress", "wife", "mistress"}
+
+
+def title_gender(name):
+    """male / female when the name starts with a gendered title ("Mr. Wan", "Sister-in-law Tian"), else None."""
+    m = re.match(r"\s*([A-Za-z]+)", str(name or ""))
+    w = m.group(1).lower() if m else ""
+    return "male" if w in _TITLE_M else ("female" if w in _TITLE_F else None)
+
+
+def title_conflict(name, other):
+    """Why name cannot be another name of the character other (a male title for a female character or the other way
+    round, or "Mr. X" vs "Mrs. X"), or ""."""
+    tg = title_gender(name)
+    if not tg or not isinstance(other, dict):
+        return ""
+    og = title_gender(other.get("name")) or _norm_gender(other.get("gender"))
+    if og in ("male", "female") and og != tg:
+        return "%s is a %s title, but %s is %s" % (str(name).split()[0], tg, other.get("name"), og)
+    return ""
+
+
+_REL_WORD = (r"(?:(?:younger|older|elder|eldest|big|little|first|second|third|fourth|fifth|half|step|twin|adoptive|foster)[\s-]+)?"
+             r"(?:brother|sister|father|mother|dad|daddy|mom|mum|mama|papa|wife|husband|son|daughter|cousin|uncle|aunt|auntie|"
+             r"grandfather|grandmother|grandpa|grandma|grandson|granddaughter|nephew|niece|sibling|twin|parent|child|"
+             r"fiance|fiancee|concubine|stepson|stepdaughter)(?:[\s-]+in[\s-]+law)?")
+
+
+def _name_rx(name):
+    parts = [re.escape(x) for x in re.split(r"[\s-]+", str(name or "").strip()) if x]
+    return r"[\s-]*".join(parts) if parts else None
+
+
+def is_relative_of(notes, name):
+    """True when the notes call this entry a relative of name: "Name's younger brother", "brother of Name",
+    "Name's sister-in-law", "wife to Name"."""
+    t = str(notes or "")
+    n = _name_rx(name)
+    if not t or not n:
+        return False
+    pats = (r"(?<![\w])" + n + r"\s*['\u2019]s?\s+(?:[\w-]+\s+){0,2}?" + _REL_WORD + r"\b",
+            r"\b" + _REL_WORD + r"\s+(?:of|to)\s+(?:the\s+)?" + n + r"(?![\w])")
+    return any(re.search(x, t, re.I) for x in pats)
+
+
+_ALIAS_WORDS = (r"(?:alias|nick-?name|pet\s+name|short(?:ened)?\s+(?:name|form)|another\s+name|other\s+name|title\s+form|"
+                r"form\s+of\s+address|courtesy\s+name|childhood\s+name|milk\s+name|diminutive)")
+
+
+def says_alias_of(notes, names):
+    """True when the notes say this entry is another name of one of names: "alias of X", "nickname for X", "short for X",
+    "same person as X", "also called X", "X's nickname", "X, also known as ..."."""
+    t = str(notes or "")
+    if not t:
+        return False
+    for name in names or []:
+        n = _name_rx(name)
+        if not n or len(re.sub(r"[\W_]+", "", str(name))) < 2:
+            continue
+        nb = r"(?:the\s+)?" + n + r"(?![\w])"
+        pats = (_ALIAS_WORDS + r"\s+(?:of|for|used\s+for)\s+" + nb,
+                r"\bshort\s+for\s+" + nb,
+                r"\bsame\s+(?:person|character)\s+as\s+" + nb,
+                r"\b(?:also\s+called|also\s+known\s+as|a\.?k\.?a\.?)\s+" + nb,
+                r"(?<![\w])" + n + r"\s*['\u2019]s?\s+" + _ALIAS_WORDS + r"\b",
+                r"(?<![\w])" + n + r",?\s+(?:also\s+called|also\s+known\s+as|a\.?k\.?a\.?)\b")
+        if any(re.search(x, t, re.I) for x in pats):
+            return True
+    return False
+
+
+def add_aliases(other, c):
+    """Add c's name, target and aliases to other's aliases (and "also called ..." to its notes). Returns the names added.
+    1.3.8: an alias merged into an existing entry ("A Ran" -> Murong Lingran) stays known to the polish prompt."""
+    have = {_key(other.get("name"))} | {_key(a) for a in (other.get("aliases") or []) if isinstance(a, str)}
+    if other.get("target"):
+        have.add(_key(other["target"]))
+    aliases = alias_list(other.get("aliases") or [], other.get("name"))
+    added = []
+    for a in [c.get("name"), c.get("target")] + list(c.get("aliases") or []):
+        a = re.sub(r"\s+", " ", str(a or "")).strip()[:60]
+        if a and _key(a) not in have and len(aliases) < MAX_ALIASES:
+            have.add(_key(a))
+            aliases.append(a)
+            added.append(a)
+    other["aliases"] = aliases
+    notes = str(other.get("notes") or "").strip()
+    miss = [a for a in added if a.lower() not in notes.lower()]
+    if miss:
+        other["notes"] = (notes.rstrip(" .;") + ("; " if notes else "") + "also called " + ", ".join(miss)).strip()
+    if other.get("auto") and added:
+        other["auto"] = False
+    return added
+
+
+def backup_glossary(slug):
+    """Copy glossary.json to glossary_backups/ and return the backup's file name."""
+    bdir = pdir(slug) / "glossary_backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    backup = bdir / ("glossary-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+    write_text(backup, read_text(pdir(slug) / "glossary.json", "{}"))
+    return backup.name
+
+
+def merge_character_into(gl, src_name, dst_name):
+    """1.4.3 "Merge into...": the character row src_name becomes an alias of dst_name (found by name or alias). Its name,
+    target and aliases go into dst's aliases, the counts are added up, the earlier first chapter is kept, a missing
+    gender or notes are taken over, and the src row is removed. Returns {"source", "target", "added"}."""
+    chars = gl.setdefault("characters", [])
+    src = next((c for c in chars if isinstance(c, dict) and _key(c.get("name")) == _key(src_name)), None)
+    if src is None:
+        raise ValueError("no character called %s" % src_name)
+    dst = next((c for c in chars if isinstance(c, dict) and _key(c.get("name")) == _key(dst_name)), None)
+    if dst is None:
+        dst = next((c for c in chars if isinstance(c, dict) and c is not src and
+                    _key(dst_name) in {_key(a) for a in (c.get("aliases") or []) if isinstance(a, str)}), None)
+    if dst is None:
+        raise ValueError("no character called %s" % dst_name)
+    if dst is src:
+        raise ValueError("choose another character to merge into")
+    added = add_aliases(dst, src)
+    try:
+        dst["seen"] = int(dst.get("seen", 1) or 1) + int(src.get("seen", 1) or 1)
+    except (TypeError, ValueError):
+        pass
+    try:
+        if src.get("first_ch") and (not dst.get("first_ch") or int(src["first_ch"]) < int(dst["first_ch"])):
+            dst["first_ch"] = src["first_ch"]
+    except (TypeError, ValueError):
+        pass
+    if _norm_gender(dst.get("gender")) in ("", "unknown") and _norm_gender(src.get("gender")) not in ("", "unknown"):
+        dst["gender"], dst["pronouns"] = src.get("gender"), src.get("pronouns") or dst.get("pronouns", "")
+    if not str(dst.get("notes") or "").strip() and str(src.get("notes") or "").strip():
+        dst["notes"] = src["notes"]
+    dst["auto"] = False
+    gl["characters"] = [c for c in chars if c is not src]
+    return {"source": src.get("name"), "target": dst.get("name"), "added": added}
+
+
 def _record_gender_change(e, gc, chapter):
     """Apply a gender_change reported by the extraction for this chapter. Auto entries get a timeline entry;
     user-edited entries only get a pending suggestion. Returns 1 if something was stored, else 0.
@@ -533,13 +700,41 @@ def merge_glossary(gl, found, chapter_num, text=None):
     for c in gl["characters"]:            # 1.3.8: an alias kept by the review counts for its character, not as a new entry
         for a in (c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []:
             by_name.setdefault(_key(a), c)
-    for c in (found or {}).get("characters", []) or []:
-        if not isinstance(c, dict):
-            continue
+    attached = []
+
+    def _attach(e, a):
+        """1.4.3: add a as an alias of e when no entry has that name or alias yet. True when added."""
+        a = re.sub(r"\s+", " ", str(a or "")).strip()
+        if not a or len(a) > 60 or _key(a) in by_name or title_conflict(a, e):
+            return False
+        why_a = auto_name_problem(a)
+        if why_a and not why_a.startswith("only titles"):
+            return False          # a label or "The ..." description is not another name (a title form is fine)
+        al = alias_list(e.get("aliases") or [], e.get("name"))
+        if len(al) >= MAX_ALIASES:
+            return False
+        al.append(a)
+        e["aliases"] = al
+        by_name[_key(a)] = e
+        attached.append("%s -> %s" % (a, e.get("name")))
+        return True
+
+    fc = [c for c in (found or {}).get("characters", []) or [] if isinstance(c, dict)]
+    fc.sort(key=lambda c: 1 if str(c.get("alias_of") or "").strip() else 0)   # full names first, then other names
+    for c in fc:
         name = str(c.get("name") or "").strip()
         if not name or len(name) > 60:
             continue
         k = _key(name)
+        als = c.get("aliases") if isinstance(c.get("aliases"), list) else []
+        # 1.4.3: {"name": "Ah Lin", "alias_of": "Lin Lingran"}: another name of a known character, not a new character
+        ao = str(c.get("alias_of") or "").strip()
+        if ao and _key(ao) != k and k not in by_name:
+            tgt = by_name.get(_key(ao))
+            if tgt is not None and not is_relative_of(c.get("notes"), tgt.get("name")) and _attach(tgt, name):
+                tgt["seen"] = int(tgt.get("seen", 1) or 1) + 1
+                added += 1
+                continue
         if k in by_name:
             e = by_name[k]
             e["seen"] = int(e.get("seen", 1) or 1) + 1
@@ -549,6 +744,9 @@ def merge_glossary(gl, found, chapter_num, text=None):
                     if v and (not (e.get(f) or "").strip() or (e.get(f) or "").lower() == "unknown"):
                         e[f] = v[:200]
             added += _record_gender_change(e, c.get("gender_change"), chapter_num)
+            for a in als:
+                if not is_relative_of(c.get("notes"), a) and _attach(e, a):
+                    added += 1
             continue
         why = auto_name_problem(name, stats)
         if why:
@@ -559,6 +757,9 @@ def merge_glossary(gl, found, chapter_num, text=None):
         gl["characters"].append(e)
         by_name[k] = e
         added += 1
+        for a in als:
+            if not is_relative_of(c.get("notes"), a):
+                _attach(e, a)
     by_src = {_key(t.get("source")): t for t in gl.setdefault("terms", [])}
     names = character_names(gl)          # 1.4.1: after the characters above, so this chapter's new names count too
     renamed = []
@@ -583,6 +784,11 @@ def merge_glossary(gl, found, chapter_num, text=None):
     if rejected:
         try:
             print("auto-glossary ch %s: not added as characters: %s" % (chapter_num, "; ".join(rejected)), flush=True)
+        except Exception:
+            pass
+    if attached:
+        try:
+            print("auto-glossary ch %s: other names kept as aliases: %s" % (chapter_num, "; ".join(attached)), flush=True)
         except Exception:
             pass
     if renamed:
@@ -658,9 +864,9 @@ def save_glossary(slug, gl, machine=False):
     for c in gl.get("characters", []) or []:
         if isinstance(c, dict) and str(c.get("name") or "").strip():
             e = {k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "first_ch", "seen") if c.get(k) not in (None, "")}
-            al = [str(a).strip()[:60] for a in (c.get("aliases") or []) if isinstance(a, str) and a.strip()] if isinstance(c.get("aliases"), list) else []
+            al = alias_list(c.get("aliases") or [], c.get("name"))
             if al:
-                e["aliases"] = al[:20]   # 1.3.8: other names of this character (kept when the review merges an alias)
+                e["aliases"] = al        # 1.3.8: other names of this character; 1.4.3: shown and edited on the Glossary tab
             gc, gp, gd = clean_gender_changes(c.get("gender_changes")), _clean_pending(c.get("gender_pending")), _clean_dismissed(c.get("gender_dismissed"))
             if gc:
                 e["gender_changes"] = gc
@@ -906,12 +1112,26 @@ def polish_title(settings, prompts, gl, raw_title, book_title="", chapter_num=No
     return out if 0 < len(out) <= 150 else bare
 
 
+GLOSSARY_ALIAS_RULE = (
+    "Other names (1.4.3): when the chapter calls a character by a nickname, short name, pet name, courtesy name or a "
+    "title form (\"Ah Lin\", \"Lin'er\", \"Miss Lin\", \"Brother Wu\", \"Ninth Brother\") and it is clear WHO is meant, do "
+    "not list that name as a separate character. Put it in that character's \"aliases\" list instead: {\"name\": \"<full "
+    "name, spelled as in the known glossary>\", \"gender\": \"...\", \"pronouns\": \"...\", \"notes\": \"...\", \"aliases\": "
+    "[\"Ah Lin\"]}. If only the other name is written in this chapter, give {\"name\": \"Ah Lin\", \"alias_of\": \"<full name "
+    "from the known glossary>\"}. Only do this when it is certainly the same person: a relative, master, servant, "
+    "companion or someone else with the same surname is a different character, and \"Mr. X\" and \"Mrs. X\" are two "
+    "people. Write aliases exactly as the text writes them.")
+
+
 def extract_glossary(settings, prompts, gl, chapter_title, text, chapter_num=None):
     sec = prompts.get("glossary", {})
     c = _ctx(settings, gl, prompts, chapter_num, rule=False)
     n = int(settings.get("glossary_source_chars", 9000))
     vals = {"glossary": c["glossary"], "chapter_title": chapter_title, "text": text[:n], "name_instructions": c["name_instructions"]}
     system = fill(sec.get("system", ""), vals)
+    ar = sec.get("alias_rule") if isinstance(sec.get("alias_rule"), str) and sec.get("alias_rule").strip() else GLOSSARY_ALIAS_RULE
+    if "alias_of" not in system:
+        system = system + "\n" + ar          # 1.4.3: other names go into aliases / alias_of, not new characters
     extra = _gt_text(prompts, "extract_rule").strip()
     if extra:
         system = system + "\n" + extra

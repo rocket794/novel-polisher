@@ -1,29 +1,33 @@
 {
-  "version": "1.4.2",
-  "tag": "v1.4.2",
+  "version": "1.4.3",
+  "tag": "v1.4.3",
   "released": "2026-12-17",
   "notes": [
-    "Review glossary is much faster. Clear, ordinary names are now kept by the program itself without asking the model: a clean name of 1 to 3 words that appears at least 3 times, has no similar spelling anywhere in the glossary (so split or joined spellings like \"He Lianrongjiu\" and \"Helian Rongjiu\" are always checked by the model), has no warning words in its notes, and whose gender the book's text does not dispute. The review status shows how many entries the program kept and how many the model checked.",
-    "For the entries that still go to the model, it first gives a quick answer without thinking. A plain \"keep\" is accepted right away. Only when the quick answer suggests a change (rename, remove or gender), or is unreadable, is the entry checked again with thinking, the same careful way as in 1.4.1. All the 1.4.1 checks on renames and gender changes still apply."
+    "Review glossary is faster again. In 1.4.2 the program kept only a few names itself, because any name that was part of another name (\"Murong\" in \"Murong Lingran\") or one letter away from another (\"Mrs. Wei\" / \"Mrs. Wen\") counted as a possible misspelling, and ordinary words in the notes such as \"family\" or \"village\" also sent a name to the model. Now only real spelling twins count (the same letters with different spacing, or a one-letter typo in a long name), and only notes that say the entry is another name, a duplicate or not a character send it to the model.",
+    "The quick first answer is told to keep a name unless it is clearly wrong, and when it suggests a gender change that the program's pronoun count does not support, the program keeps the entry right away instead of asking again with thinking.",
+    "The time left is now worked out from the last 30 entries, so a few quick entries at the start no longer show a much too short time.",
+    "Aliases: on the Glossary tab every character now shows its other names (nicknames, short names, title forms) under the name, and you can add or remove them. The new ⇒ button on a character row merges that row into another character: its name becomes an alias, the counts are added up and the row is removed. A backup of the glossary is saved first. The polisher keeps every alias exactly as the book writes it.",
+    "When the glossary is built while polishing, the model now puts a nickname or title form of a known character in that character's aliases instead of making a new character, so the list stays much shorter. Relatives and \"Mr. X\" / \"Mrs. X\" are never joined.",
+    "Review glossary has a new group \"Add as alias\": entries whose notes or the model say they are another name of a character that is already in the glossary. Ticking one moves the name into that character's aliases without changing the book's wording. Uncertain cases stay in \"Merge suggestions\" and are never ticked by Tick all, and the 1.4.1 checks for relatives and spelling fixes still apply."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72792505,
-        "sha256": "f260929fef4eab5c90034c7a2d740c53744f43ec785f44a46a836cd933fbaa27"
+        "size": 72783334,
+        "sha256": "c85fe842d73dfdd5969267ec572295de0bb178286d082cd7d576573f75aa347a"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32339216,
-        "sha256": "5beb2b7f8c512db4c6c8f1525d43201bb38982487d93d4442f47145423e8ff6e"
+        "size": 32327627,
+        "sha256": "eb68fb5230890cfe3b58b58fe7c0a88c11bc30eaa9c92795fdd4bd3475d4fb3b"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10811372,
-      "sha256": "5417ed083856537c17cf4fa0457cbee011a9667e0b86125bc3bf2df83c1c43bf"
+      "size": 10812008,
+      "sha256": "c791887dc58e6f07a2b0bff30766e9b185ba7f500f94f756e4d18f0803bed5d1"
     }
   }
 }

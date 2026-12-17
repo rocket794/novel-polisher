@@ -30,6 +30,18 @@ REVIEW_NUM_PREDICT = 3000     # max tokens (thinking + answer) per entry, so a r
 # unreadable or cut-off answer, or a timeout goes to pass 2, which is the 1.4.1 call with thinking on.
 REVIEW_FAST_NUM_PREDICT = 700  # max tokens for the fast pass (the answer is one short JSON object)
 REVIEW_FAST_TIMEOUT = 90       # seconds for the fast pass; on a timeout the entry goes to the thinking pass
+# 1.4.3: the ETA is the average of the last ETA_WINDOW entries times the entries left, shown once ETA_MIN_DONE are done.
+# Root cause of "43 min" turning into "almost 4 hours" on mum's PC: elapsed / done over the whole run, and the first
+# entries were quick program decisions.
+ETA_WINDOW = 30
+ETA_MIN_DONE = 5
+
+
+def rolling_eta(recent, done, left):
+    """Seconds left from the recent per-entry times, or None while fewer than ETA_MIN_DONE entries are done."""
+    if done < ETA_MIN_DONE or not recent:
+        return None
+    return int(sum(recent) / len(recent) * max(0, left))
 
 
 def _log(msg):
@@ -70,11 +82,15 @@ REVIEW_DEFAULTS = {
         "\"House\", \"Water\").\n"
         "- fix_gender: a real named character whose gender or pronouns are wrong according to the notes and the text. "
         "Give gender (male, female, nonbinary or unknown) and pronouns (he/him, she/her, they/them).\n"
-        "Name rules (1.4.1):\n"
-        "- Aliases, nicknames, pet names, short names and title forms are names in their own right: KEEP them as they "
-        "are (\"Ah Lin\", \"Lin'er\", \"Miss Zhao\", \"Brother Wu\", \"Mrs. Gao\", \"Steward Li\"). Never rename one to the "
-        "character's full name, even when the notes say \"alias of X\"; the novel uses that form, and the polisher "
-        "needs it as written.\n"
+        "- alias: this entry is another name (nickname, pet name, short name or title form) of ONE character who already "
+        "has an entry, and the notes or the text clearly say so (\"alias of X\", \"nickname of X\", \"short for X\", "
+        "\"also called ...\"). Give that character's name in new_name, exactly as the glossary or the notes write it. "
+        "The entry then becomes an alias of that character; its wording in the book does not change.\n"
+        "Name rules (1.4.1, alias 1.4.3):\n"
+        "- Aliases, nicknames, pet names, short names and title forms are names in their own right: never RENAME one to "
+        "the character's full name (\"Ah Lin\", \"Lin'er\", \"Miss Zhao\", \"Brother Wu\", \"Mrs. Gao\", \"Steward Li\" "
+        "stay as written; the novel uses that form, and the polisher needs it). When it is clearly another name of one "
+        "known character, choose alias instead; when you are not sure who it means, choose keep.\n"
         "- Never rename an entry to a different person just because the notes or the text mention that person "
         "(a relative, companion, master, servant, someone the character supports, follows or meets). Names that share "
         "a surname or a syllable are usually different people (\"Zhao Le\" is not \"Zhao Lezheng\", \"Lin Ding\" is not "
@@ -94,8 +110,17 @@ REVIEW_DEFAULTS = {
         "- If the entry has gender_changes (a gender timeline), never suggest fix_gender.\n"
         "Think it through carefully, using the name, the notes, the pronoun count and the text excerpts. When it is a real "
         "name and you are not sure, choose keep. Answer with ONLY a JSON object: "
-        "{\"action\": \"keep|rename|remove|fix_gender\", \"new_name\": \"\", \"gender\": \"\", \"pronouns\": \"\", "
+        "{\"action\": \"keep|rename|remove|fix_gender|alias\", \"new_name\": \"\", \"gender\": \"\", \"pronouns\": \"\", "
         "\"reason\": \"one short line\"}"
+    ),
+    # 1.4.3: added to the system text for the quick pass only. Root cause of 43% of the entries going to the slow pass on
+    # mum's PC: without thinking, qwen3:8b flagged real names for "remove" (32 of 49 were "keep" after thinking) and
+    # "fix_gender" (15 of 19).
+    "fast_rule": (
+        "QUICK CHECK: answer at once. Choose keep unless the entry is CLEARLY wrong. A real personal name is always "
+        "keep, never remove, also when it is unusual, foreign-sounding, one word, a nickname, or a title with a name. "
+        "Choose remove only for an obvious label, title alone, description, group, place, item or ordinary English word. "
+        "Choose fix_gender only when the program's count above clearly shows the other gender. When in doubt, keep."
     ),
     "user": (
         "Book: {book_title}\n\nGlossary entry:\n{entry}\n\n{evidence}\n\n"
@@ -423,6 +448,10 @@ def _normalize(obj, c):
         return None
     act = str(obj.get("action") or "").strip().lower().replace("-", "_").replace(" ", "_")
     act = {"delete": "remove", "fix": "fix_gender", "gender": "fix_gender", "fixgender": "fix_gender"}.get(act, act)
+    # 1.4.3: "alias" (another name of an existing character) is a rename that check_rename turns into "add as alias of X"
+    as_alias = act in ("alias", "alias_of", "add_alias", "add_as_alias", "merge", "merge_alias", "aliases")
+    if as_alias:
+        act = "rename"
     if act not in ACTIONS:
         return None
     new_name = str(obj.get("new_name") or "").strip()[:60]
@@ -432,8 +461,12 @@ def _normalize(obj, c):
         act = "keep" if not gender or gender == P._norm_gender(c.get("gender")) else "fix_gender"
     if act == "fix_gender" and (not gender or (gender == P._norm_gender(c.get("gender")) and pron == str(c.get("pronouns") or "").strip().lower())):
         act = "keep"
-    return {"action": act, "new_name": new_name if act == "rename" else "", "gender": gender if act in ("rename", "fix_gender") else "",
-            "pronouns": pron if act in ("rename", "fix_gender") else "", "reason": str(obj.get("reason") or "").strip()[:240]}
+    out = {"action": act, "new_name": new_name if act == "rename" else "", "gender": gender if act in ("rename", "fix_gender") else "",
+           "pronouns": pron if act in ("rename", "fix_gender") else "", "reason": str(obj.get("reason") or "").strip()[:240]}
+    if as_alias and act == "rename":
+        out["as_alias"] = True
+        out["gender"], out["pronouns"] = "", ""      # an alias takes the character's gender
+    return out
 
 
 # ---------------------------------------------------------------- 1.4.1: rename check by the program
@@ -446,10 +479,7 @@ def _normalize(obj, c):
 # and turns it into keep when the notes say the entry is a relative of the new name, or when only the word order changed
 # (a title moved: "Steward Li" -> "Li Steward").
 
-_REL_WORD = (r"(?:(?:younger|older|elder|eldest|big|little|first|second|third|fourth|fifth|half|step|twin|adoptive|foster)[\s-]+)?"
-             r"(?:brother|sister|father|mother|dad|daddy|mom|mum|mama|papa|wife|husband|son|daughter|cousin|uncle|aunt|auntie|"
-             r"grandfather|grandmother|grandpa|grandma|grandson|granddaughter|nephew|niece|sibling|twin|parent|child|"
-             r"fiance|fiancee|concubine|stepson|stepdaughter)(?:[\s-]+in[\s-]+law)?")
+_REL_WORD = P._REL_WORD       # 1.4.3: shared with the extraction merge (polisher.py)
 
 
 def letters(s):
@@ -457,21 +487,8 @@ def letters(s):
     return re.sub(r"[\W_]+", "", str(s or "").lower())
 
 
-def _name_rx(name):
-    parts = [re.escape(x) for x in re.split(r"[\s-]+", str(name or "").strip()) if x]
-    return r"[\s-]*".join(parts) if parts else None
-
-
-def is_relative_of(notes, name):
-    """True when the notes call this entry a relative of name: "Name's younger brother", "brother of Name",
-    "Name's sister-in-law", "wife to Name"."""
-    t = str(notes or "")
-    n = _name_rx(name)
-    if not t or not n:
-        return False
-    pats = (r"(?<![\w])" + n + r"\s*['\u2019]s?\s+(?:[\w-]+\s+){0,2}?" + _REL_WORD + r"\b",
-            r"\b" + _REL_WORD + r"\s+(?:of|to)\s+(?:the\s+)?" + n + r"(?![\w])")
-    return any(re.search(x, t, re.I) for x in pats)
+_name_rx = P._name_rx
+is_relative_of = P.is_relative_of
 
 
 def name_index(chars):
@@ -522,9 +539,24 @@ def check_rename(r, c, idx):
             out["gender"], out["pronouns"] = "", ""
         return out
     other = find_other(idx, new, c)
+    # 1.4.3: "Mr. X" is never another name of a woman (or "Mrs. X" of a man); an alias needs an existing character
+    if other is not None and P.title_conflict(old, other):
+        why = P.title_conflict(old, other)
+    elif other is None and r.get("as_alias"):
+        why = "no character called %s is in the glossary" % new
+    if why:
+        out.update({"action": "keep", "new_name": "", "gender": "", "pronouns": "", "model_new_name": new, "guard": why,
+                    "reason": ("Kept by the program: %s. (The model suggested %s %s: %s)" % (
+                        why, "adding it as an alias of" if r.get("as_alias") else "merging it into", new, r.get("reason") or ""))[:400]})
+        return out
     if other is not None:
-        out["kind"] = "merge"
+        # 1.4.3: a clear alias (the model chose "alias", or the notes say "alias of / nickname of / short for X") is
+        # "add as alias of X"; any other rename to an existing character stays an uncertain "merge with X?"
+        names = [other.get("name"), other.get("target"), new] + list(other.get("aliases") or [])
+        clear = bool(r.get("as_alias")) or P.says_alias_of(c.get("notes"), [x for x in names if x])
+        out["kind"] = "alias" if clear else "merge"
         out["merge_with"] = other.get("name") or new
+        out["gender"], out["pronouns"] = ("", "") if clear else (out.get("gender", ""), out.get("pronouns", ""))
     else:
         out["kind"] = "rename"
     return out
@@ -614,19 +646,21 @@ def code_decision(c):
 AUTO_KEEP_MIN_SEEN = 3
 _TITLE_ABBR = {"mr.", "mrs.", "ms.", "dr."}
 _NAME_WORD = re.compile(r"^[A-Za-z][A-Za-z'\u2019]*(?:-[A-Za-z][A-Za-z'\u2019]*)*$")
+# 1.4.3: root cause of auto-keep firing for only 6 of 210 entries on mum's PC: the 1.4.2 list blocked ordinary story
+# words ("son of the Gao family", "village", "dog", "space"). Now only notes that say the entry ITSELF is another name, a
+# duplicate or not a character stop the auto-keep.
 _RED_FLAG = re.compile(
-    r"\b(?:alias|aka|a\.k\.a|also\s+(?:called|known)|same\s+(?:as|person|character)|duplicate|typo|misspel\w*|spelling|"
-    r"possibly|maybe|perhaps|unclear|uncertain|unknown|not\s+a\s+name|not\s+named|unnamed|nameless|generic|"
-    r"title|nickname|refers?\s+to|mistransl\w*|translation|"
-    r"gender|disguis\w*|cross-?dress\w*|actually|pretend\w*|"
-    r"place|location|village|town|city|county|province|country|kingdom|empire|dynasty|era|period|year|season|festival|"
-    r"street|road|mountain|river|lake|sea|island|forest|valley|palace|mansion|manor|residence|courtyard|hall|temple|"
-    r"building|house|shop|store|restaurant|inn|tavern|hotel|company|corporation|factory|school|academy|hospital|"
-    r"sect|clan|family|tribe|group|team|army|organi[sz]ation|gang|guild|society|faction|"
-    r"item|artifact|artefact|object|weapon|sword|blade|treasure|pill|elixir|medicine|potion|herb|plant|flower|tree|fruit|"
-    r"food|dish|skill|technique|art|spell|method|formation|system|space|realm|level|rank|"
-    r"animal|beast|creature|pet|dog|cat|bird|horse|snake|monkey|spirit|ghost|demon|god|deity|"
-    r"brand|product|book|song|game|app|program|robot|ai)\b", re.I)
+    r"\b(?:(?:alias|nick-?name|pet\s+name|short(?:ened)?\s+(?:name|form)|title\s+form|courtesy\s+name|"
+    r"form\s+of\s+address|another\s+name|other\s+name|different\s+name)\s+(?:of|for|used\s+for)|"
+    r"short\s+for|same\s+(?:person|character|people)\s+as|duplicate|typo|misspel\w*|mis-?spelling|"
+    r"a\.?k\.?a\.?|also\s+known\s+as|(?:is|are)\s+also\s+called|"
+    r"not\s+(?:a|an)\s+(?:real\s+|actual\s+)?(?:name|character|person|people)|not\s+named|unnamed|nameless|"
+    r"generic\s+(?:term|title|label|word|role)|"
+    r"(?:is|are)\s+(?:a|an|the)\s+(?:name\s+of\s+(?:a|an|the)\s+)?(?:place|location|village|town|city|country|kingdom|"
+    r"sect|clan|organi[sz]ation|group|item|object|artifact|artefact|weapon|treasure|pill|technique|skill|building|"
+    r"title|rank|term)\b|"
+    r"(?:name|title)\s+of\s+(?:a|an|the)\s+(?:place|location|village|town|city|sect|clan|organi[sz]ation|group|item|"
+    r"object|artifact|weapon|treasure|pill|technique|skill|building|shop|restaurant|company))", re.I)
 
 
 def _plain_name_words(name):
@@ -673,19 +707,62 @@ def twin_index(chars):
     return out
 
 
+_TWIN_TITLES = {"mr", "mrs", "ms", "dr", "miss", "mister", "madam", "madame"}
+
+
+def _name_parts(f):
+    """(titles, words) of a name in letters-only form: "Mrs. Wei" -> (["mrs"], ["wei"])."""
+    ws = [letters(w) for w in re.split(r"[\s]+", str(f or "").strip()) if letters(w)]
+    tit = []
+    while ws and (ws[0] in _TWIN_TITLES or ws[0] in _W.TITLE_WORDS) and len(ws) > 1:
+        tit.append(ws.pop(0))
+    return tit, ws
+
+
+def is_twin(a, b):
+    """1.4.3: True when two spellings are the same name written differently: the same letters apart from spaces,
+    hyphens, apostrophes and case ("He Lianrongjiu" / "Helian Rongjiu"), or a one-letter typo in a long name (6+ letters,
+    in the same title and the same other words: "Murong Lingran" / "Murong Lingrann"). One name inside another
+    ("Murong" / "Murong Lingran", "Shi" / "Liu Shi"), "Mr." vs "Mrs." and short names one letter apart ("Mrs. Wei" /
+    "Mrs. Wen", "Ding" / "Ling") are different people. Root cause of 408 blocked entries on mum's PC in 1.4.2."""
+    la, lb = letters(a), letters(b)
+    if not la or not lb:
+        return False
+    if la == lb:
+        return True
+    if not _one_edit(la, lb):
+        return False
+    ta, wa = _name_parts(a)
+    tb, wb = _name_parts(b)
+    if ta != tb:
+        return False                    # Mr. / Mrs. or another title: two people
+    if len(wa) == len(wb):
+        diff = [(x, y) for x, y in zip(wa, wb) if x != y]
+        return len(diff) == 1 and min(len(diff[0][0]), len(diff[0][1])) >= 6 and _one_edit(diff[0][0], diff[0][1])
+    ca, cb = "".join(wa), "".join(wb)
+    return min(len(ca), len(cb)) >= 6 and _one_edit(ca, cb)
+
+
 def has_twin(c, twins):
-    """The other entry's spelling that is nearly the same as one of c's spellings (same letters, one inside the other,
-    or one letter apart), or "" when there is none."""
-    own = [letters(x) for x in [c.get("name"), c.get("target")] + list(c.get("aliases") or []) if letters(x)]
+    """The other entry's spelling that is the same name written differently (is_twin), or "" when there is none."""
+    own = [x for x in [c.get("name"), c.get("target")] + list(c.get("aliases") or []) if letters(x)]
+    own_l = [letters(x) for x in own]
     for k, o in twins or []:
         if o is c:
             continue
-        for n in own:
-            if k == n or _one_edit(k, n):
+        for n, f in zip(own_l, own):
+            if abs(len(k) - len(n)) > 1:
+                continue
+            if k == n:
                 return k
-            if len(k) >= 3 and len(n) >= 3 and (k in n or n in k):
+            if _one_edit(k, n) and any(is_twin(f, of) for of in _forms(o) if letters(of) == k):
                 return k
     return ""
+
+
+def _forms(c):
+    return [x for x in [c.get("name"), c.get("target")] + (list(c.get("aliases") or []) if isinstance(c.get("aliases"), list) else [])
+            if str(x or "").strip()]
 
 
 def _clear_gender(ev):
@@ -771,12 +848,23 @@ def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=No
         # 1.4.2 pass 1: no thinking (True -> False; an effort level like gpt-oss "medium"/"high" -> "low")
         fast_think = False if think is True else ("low" if isinstance(think, str) else False)
         try:
-            content, done_reason = review_chat(settings, _text(prompts, "system"), user, model, fast_think,
+            fast_system = _text(prompts, "system") + "\n" + _text(prompts, "fast_rule")   # 1.4.3: keep unless clearly wrong
+            content, done_reason = review_chat(settings, fast_system, user, model, fast_think,
                                                num_predict=REVIEW_FAST_NUM_PREDICT, timeout=REVIEW_FAST_TIMEOUT)
             res = None if done_reason == "length" else _normalize(P._parse_json_obj(content), c)
             if res and res.get("action") == "keep":
                 res["pass"] = "fast"
                 return gate_gender(res, c, ev)
+            # 1.4.3: a quick gender change that the program's count does not support is kept by code, without the slow
+            # pass (the slow pass's answer would be dropped by the same check anyway: 15 of 19 on mum's PC)
+            if res and res.get("action") == "fix_gender":
+                why_g = _gate_why(res.get("gender") or "", c, ev)
+                if why_g:
+                    return {"action": "keep", "new_name": "", "gender": "", "pronouns": "", "pass": "fast",
+                            "gender_check": "dropped", "ev": _ev_small(ev),
+                            "dropped_gender": {"gender": res.get("gender") or "", "pronouns": res.get("pronouns") or "", "why": why_g},
+                            "reason": ("Kept by the program: the quick answer suggested %s, but %s." % (
+                                res.get("gender") or "another gender", why_g))[:240]}
             fast_note = (res or {}).get("action") or ("cut off" if done_reason == "length" else "unreadable")
         except ReviewTimeout:
             fast_note = "timeout"
@@ -947,7 +1035,8 @@ def _worker(slug, model):
                        "message": "reviewing %d entries with %s%s" % (
             len(todo), model, {None: " (no thinking)", True: " (quick answer first, thinks only when it suggests a change)",
                                "high": " (quick answer first, thinks only when it suggests a change)"}.get(think, ""))})
-        t0, done, fails, since_save = time.time(), 0, 0, 0
+        done, fails, since_save = 0, 0, 0
+        recent = []      # 1.4.3: seconds per entry of the last ETA_WINDOW entries, for the rolling ETA
         for c in todo:
             if _STOP.is_set():
                 break
@@ -994,8 +1083,9 @@ def _worker(slug, model):
                 st["applied"].remove(k)
             done += 1
             since_save += 1
-            el = time.time() - t0
-            REVIEW.update({"done": done, "eta_sec": int(el / done * (len(todo) - done))})
+            recent.append(time.time() - t_entry)
+            del recent[:-ETA_WINDOW]
+            REVIEW.update({"done": done, "eta_sec": rolling_eta(recent, done, len(todo) - done)})
             if since_save >= SAVE_EVERY:
                 st["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 P.write_json(state_path(slug), st)
@@ -1016,28 +1106,8 @@ def _worker(slug, model):
 
 
 def _keep_alias(other, c):
-    """1.3.8: an alias merged into an existing entry ("A Ran" -> Murong Lingran) stays in that entry's aliases and
-    notes, so the polish prompt and the auto glossary still know it. It is never silently deleted."""
-    have = {P._key(other.get("name"))} | {P._key(a) for a in other.get("aliases") or []}
-    if other.get("target"):
-        have.add(P._key(other["target"]))
-    aliases = [str(a) for a in other.get("aliases") or [] if str(a or "").strip()]
-    added = []
-    for a in [c.get("name"), c.get("target")] + list(c.get("aliases") or []):
-        a = str(a or "").strip()
-        if a and P._key(a) not in have:
-            have.add(P._key(a))
-            aliases.append(a)
-            added.append(a)
-    other["aliases"] = aliases
-    notes = str(other.get("notes") or "").strip()
-    miss = [a for a in added if a.lower() not in notes.lower()]
-    if miss:
-        notes = (notes.rstrip(" .;") + ("; " if notes else "") + "also called " + ", ".join(miss)).strip()
-        other["notes"] = notes
-    if other.get("auto") and added:
-        other["auto"] = False
-    return added
+    """1.3.8: an alias merged into an existing entry stays in that entry's aliases and notes (1.4.3: polisher.add_aliases)."""
+    return P.add_aliases(other, c)
 
 
 def apply(slug, keys):
@@ -1057,7 +1127,7 @@ def apply(slug, keys):
         gl = P.load_glossary(slug)
         chars = gl.get("characters", [])
         by = {P._key(c.get("name")): c for c in chars}
-        drop, n = set(), {"remove": 0, "rename": 0, "merged": 0, "fix_gender": 0, "skipped": 0}
+        drop, n = set(), {"remove": 0, "rename": 0, "merged": 0, "alias": 0, "fix_gender": 0, "skipped": 0}
         for k in keys:
             r = st["reviewed"].get(k)
             c = by.get(k)
@@ -1076,7 +1146,7 @@ def apply(slug, keys):
                 n["remove"] += 1
             elif act == "rename":
                 nk = P._key(r.get("new_name"))
-                other = by.get(P._key(r.get("merge_with"))) if r.get("kind") == "merge" else None
+                other = by.get(P._key(r.get("merge_with"))) if r.get("kind") in ("merge", "alias") else None
                 if other is None or other is c or id(other) in drop:
                     other = by.get(nk)
                 if other is not None and other is not c and id(other) not in drop:
@@ -1085,7 +1155,7 @@ def apply(slug, keys):
                     if c.get("first_ch") and (not other.get("first_ch") or int(c["first_ch"]) < int(other["first_ch"])):
                         other["first_ch"] = c["first_ch"]
                     drop.add(id(c))
-                    n["merged"] += 1
+                    n["alias" if r.get("kind") == "alias" else "merged"] += 1
                 else:
                     c["name"] = r["new_name"]
                     by[nk] = c

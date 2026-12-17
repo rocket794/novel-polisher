@@ -59,6 +59,10 @@ table { border-collapse:collapse; width:100%; margin-bottom:14px; }
 th, td { border-bottom:1px solid var(--line); padding:4px 6px; text-align:left; }
 th { color:var(--dim); font-weight:500; }
 td input { width:100%; }
+.galias { display:flex; align-items:center; gap:4px; margin-top:3px; font-size:12px; }
+.galias input { font-size:12px; padding:2px 4px; }
+.gmerge { display:flex; gap:4px; margin-top:4px; font-size:12px; align-items:center; }
+.gmerge input { font-size:12px; padding:2px 4px; }
 td.auto { color:var(--dim); font-size:12px; white-space:nowrap; }
 .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:12px; }
 .card h3 { margin:0 0 10px; font-size:15px; }
@@ -283,7 +287,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <span class="muted" style="margin-left:10px">Rows you edit become your own entries; auto-glossary never overwrites them.</span>
   <div class="card" id="grCard" style="margin-top:14px">
     <h3>Review glossary with a model</h3>
-    <p class="muted">A model checks every automatic character entry, one at a time, and suggests removing labels and titles that are not names ("Woman A", "Her Majesty"), renaming badly written names, or fixing a wrong gender. Nothing changes until you tick suggestions and press Apply. A backup of the glossary is saved first. Stop any time; Start goes on where it stopped.</p>
+    <p class="muted">A model checks every automatic character entry, one at a time, and suggests removing labels and titles that are not names ("Woman A", "Her Majesty"), renaming badly written names, adding another name of a character as its alias, or fixing a wrong gender. Nothing changes until you tick suggestions and press Apply. A backup of the glossary is saved first. Stop any time; Start goes on where it stopped.</p>
     <div class="row">
       <label>Model <select id="grModel"></select></label>
       <button id="grRefresh" title="Look again which models Ollama has">Refresh</button>
@@ -536,10 +540,60 @@ function gRow(kind, e) {
   var cols = kind === "c" ? [["name", e.name], ["pronouns", e.pronouns || e.gender || ""], ["target", e.target || ""], ["notes", e.notes || ""]]
                           : [["source", e.source], ["target", e.target || ""], ["notes", e.notes || ""]];
   tr.innerHTML = cols.map(function (c) { return "<td><input data-k='" + c[0] + "' value='" + esc(c[1]) + "'></td>"; }).join("") +
-    "<td class='auto'>" + (e.auto ? "auto" + (e.first_ch ? " ch" + e.first_ch : "") : (e.name || e.source ? "yours" : "")) + "</td><td><button class='danger del'>&#10005;</button></td>";
+    "<td class='auto'>" + (e.auto ? "auto" + (e.first_ch ? " ch" + e.first_ch : "") : (e.name || e.source ? "yours" : "")) + "</td><td>" +
+    (kind === "c" ? "<button class='gmrg' type='button' title='Merge into another character: this row becomes one of its aliases'>&#8658;</button>" : "") +
+    "<button class='danger del'>&#10005;</button></td>";
   tr._orig = e;
   tr.querySelector(".del").onclick = function () { tr.remove(); };
+  if (kind === "c") {
+    /* 1.4.3: other names of this character (nicknames, short names, title forms), comma-separated */
+    var al = document.createElement("div"); al.className = "galias";
+    al.innerHTML = "<span class='muted'>Aliases:</span><input data-k='aliases' placeholder='other names, comma-separated' title='Other names the book uses for this character (nicknames, short names, title forms). The polisher keeps them as written.' value='" + esc(aliasText(e.aliases)) + "'>";
+    tr.querySelector("input[data-k=name]").parentNode.appendChild(al);
+    tr.querySelector(".gmrg").onclick = function () { gMergePicker(tr); };
+  }
   return tr;
+}
+function aliasText(a) { return Array.isArray(a) ? a.join(", ") : (a || ""); }
+function aliasArr(v) {
+  if (Array.isArray(v)) return v;
+  return String(v || "").split(",").map(function (x) { return x.trim(); }).filter(function (x) { return !!x; });
+}
+/* 1.4.3: "Merge into...": this row becomes an alias of another character (saved on the server, with a backup) */
+function gMergePicker(tr) {
+  if (tr._mbox) { tr._mbox.remove(); tr._mbox = null; return; }
+  var src = (tr.querySelector("input[data-k=name]").value || "").trim();
+  if (!src || !S.slug) return;
+  var names = [];
+  [].forEach.call($("gchars").children, function (r) {
+    var i = r.querySelector("input[data-k=name]"); var n = i ? i.value.trim() : "";
+    if (n && r !== tr && names.indexOf(n) < 0) names.push(n);
+  });
+  names.sort(function (a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; });
+  var dl = $("gMergeNames");
+  if (!dl) { dl = document.createElement("datalist"); dl.id = "gMergeNames"; document.body.appendChild(dl); }
+  dl.innerHTML = names.map(function (n) { return "<option value='" + esc(n) + "'>"; }).join("");
+  var box = document.createElement("div"); box.className = "gmerge";
+  box.innerHTML = "<span class='muted'>Merge into:</span><input list='gMergeNames' placeholder='character name'><button type='button' class='primary'>Merge</button><button type='button'>Cancel</button>";
+  tr.querySelector("input[data-k=name]").parentNode.appendChild(box);
+  tr._mbox = box;
+  var inp = box.querySelector("input"), bs = box.querySelectorAll("button");
+  inp.focus();
+  bs[1].onclick = function () { box.remove(); tr._mbox = null; };
+  bs[0].onclick = function () {
+    var dst = inp.value.trim();
+    var hit = names.filter(function (n) { return n.toLowerCase() === dst.toLowerCase(); })[0];
+    if (!hit) { banner("Choose a character from the list to merge “" + src + "” into."); return; }
+    if (!confirm("Merge “" + src + "” into “" + hit + "”?\n\n“" + src + "” and its aliases become aliases of “" + hit + "”, the counts are added up and the “" + src + "” row is removed. The book's wording is not changed. Your other edits on this page are saved too, and a backup of the glossary is saved first.")) return;
+    api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/merge", { source: src, target: hit, glossary: collectGlossary() })
+      .then(function (j) {
+        S.gloss = j.glossary; renderGlossary();
+        var r = j.result || {};
+        banner("Merged “" + (r.source || src) + "” into “" + (r.target || hit) + "”" + ((r.added || []).length ? " (new aliases: " + r.added.join(", ") + ")" : "") + ". Backup: glossary_backups/" + (r.backup || ""), "info");
+        refresh(false);
+      })
+      .catch(function (e) { banner(e.message); });
+  };
 }
 function renderGlossary() {
   var g = S.gloss || { characters: [], terms: [] };
@@ -559,6 +613,7 @@ function collectGlossary() {
     var pr = (o.pronouns || "").toLowerCase();
     if (pr.indexOf("she") >= 0) o.gender = "female"; else if (pr.indexOf("he") === 0 || pr.indexOf("he/") >= 0) o.gender = "male";
     if (o.pronouns === "male" || o.pronouns === "female") { o.gender = o.pronouns; o.pronouns = o.gender === "male" ? "he/him" : "she/her"; }
+    if ("aliases" in o) o.aliases = aliasArr(o.aliases);
     if (o.name) out.characters.push(o);
   });
   [].forEach.call($("gterms").children, function (tr) {
@@ -794,6 +849,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
         o.gender_pending = tr._tl.pending.map(function (c) { return { from_chapter: c.from_chapter, gender: c.gender, pronouns: c.pronouns, note: c.note }; });
         o.gender_dismissed = tr._tl.dismissed.slice();
       }
+      if ("aliases" in o) o.aliases = aliasArr(o.aliases);
       if (o.name) out.characters.push(o);
     });
     [].forEach.call(document.getElementById("gterms").children, function (tr) {
@@ -895,7 +951,9 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   }
   /* 1.4.1: a rename to another existing character is a merge: own group, never ticked by Tick all */
   function isMerge(p) { return p.action === "rename" && p.kind === "merge"; }
-  function isGender(p) { return !isMerge(p) && (p.action === "fix_gender" || (p.action === "rename" && !!p.gender)); }
+  /* 1.4.3: a clear other name of an existing character: "add as alias of X", own group */
+  function isAlias(p) { return p.action === "rename" && p.kind === "alias"; }
+  function isGender(p) { return !isMerge(p) && !isAlias(p) && (p.action === "fix_gender" || (p.action === "rename" && !!p.gender)); }
   function evHtml(p) {
     var e = p.ev;
     if (!e) return "";
@@ -907,6 +965,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   }
   function change(p) {
     if (p.action === "remove") return "remove";
+    if (isAlias(p)) return "add as alias of <b>" + esc(p.merge_with || p.new_name) + "</b>";
     if (isMerge(p)) return "merge with <b>" + esc(p.merge_with || p.new_name) + "</b>?" + (p.merge_with && p.merge_with !== p.new_name ? " <span class='muted'>(suggested: " + esc(p.new_name) + ")</span>" : "");
     if (p.action === "rename") return (p.kind === "spacing" ? "fix spelling to <b>" : "rename to <b>") + esc(p.new_name) + "</b>" + (p.gender ? " (" + esc(p.gender) + ", " + esc(p.pronouns) + ")" : "");
     if (p.action === "fix_gender") return esc(p.cur_gender || "?") + " &rarr; <b>" + esc(p.gender) + "</b> (" + esc(p.pronouns) + ")";
@@ -954,8 +1013,8 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     GR.sig = sig; GR.props = props;
     if (!props.length) { $("grProps").innerHTML = "<p class='muted'>No suggestions yet." + (j.gender_dropped_total ? " (" + j.gender_dropped_total + " gender change(s) the model suggested were left out because the book's text does not clearly support them.)" : "") + "</p>"; return; }
     /* 1.3.8: gender suggestions (checked against the book's text by the program) get their own group, never ticked */
-    var counts = {}, main = [], gen = [], mrg = [];
-    props.forEach(function (p, i) { var a = isMerge(p) ? "merge" : p.action; counts[a] = (counts[a] || 0) + 1; (isMerge(p) ? mrg : isGender(p) ? gen : main).push(i); });
+    var counts = {}, main = [], gen = [], mrg = [], als = [];
+    props.forEach(function (p, i) { var a = isAlias(p) ? "alias" : isMerge(p) ? "merge" : p.action; counts[a] = (counts[a] || 0) + 1; (isAlias(p) ? als : isMerge(p) ? mrg : isGender(p) ? gen : main).push(i); });
     var head = "<tr><th style='width:30px'></th><th style='width:22%'>Entry</th><th style='width:22%'>Change</th><th>Why</th><th style='width:60px'>Ch.</th></tr>";
     function row(i, cls) {
       var p = props[i];
@@ -964,6 +1023,9 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     var h = "<p>" + props.length + " suggestions (" + Object.keys(counts).map(function (k) { return counts[k] + " " + k.replace("_", " "); }).join(", ") + ")." +
       " <button id='grAll'>Tick all</button> <button id='grNone'>Untick all</button> <button id='grApply' class='primary'>Apply ticked</button></p>";
     if (main.length) h += "<table><thead>" + head + "</thead><tbody>" + main.map(function (i) { return row(i, "grTick"); }).join("") + "</tbody></table>";
+    if (als.length) h += "<h4 style='margin:14px 0 4px'>Add as alias (another name of the same character)</h4>" +
+      "<p class='muted'>The entry's notes or the model say this is another name (nickname, short name or title form) of a character that is already in the glossary. When you tick one, the row is removed and its name is added to that character's Aliases, so the polisher still knows it; the book's wording is not changed. Relatives and Mr./Mrs. mix-ups are already left out by the program. <button id='grAllA' type='button'>Tick all aliases</button></p>" +
+      "<table><thead>" + head + "</thead><tbody>" + als.map(function (i) { return row(i, "grTickA"); }).join("") + "</tbody></table>";
     if (mrg.length) h += "<h4 style='margin:14px 0 4px'>Merge suggestions (check carefully)</h4>" +
       "<p class='muted'>The model wants to fold these entries into another character that is already in the glossary. That is only right when both are really the same person; nicknames, short names and title forms (Miss X, Brother X, Mrs. X) are better kept as they are. When you tick one, the entry is removed and its name is kept as an alias of the other character. Tick all does not tick them: tick each one yourself.</p>" +
       "<table><thead>" + head + "</thead><tbody>" + mrg.map(function (i) { return row(i, "grTickM"); }).join("") + "</tbody></table>";
@@ -973,7 +1035,8 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     if (j.gender_dropped_total) h += "<p class='muted'>" + j.gender_dropped_total + " gender change(s) the model suggested were left out because the book's text does not clearly support them.</p>";
     $("grProps").innerHTML = h;
     $("grAll").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick"), function (c) { c.checked = true; }); };
-    $("grNone").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick, .grTickG, .grTickM"), function (c) { c.checked = false; }); };
+    $("grNone").onclick = function () { [].forEach.call(document.querySelectorAll(".grTick, .grTickG, .grTickM, .grTickA"), function (c) { c.checked = false; }); };
+    if ($("grAllA")) $("grAllA").onclick = function () { [].forEach.call(document.querySelectorAll(".grTickA"), function (c) { c.checked = true; }); };
     $("grApply").onclick = applyTicked;
   }
   function refreshGR() {
@@ -986,15 +1049,16 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     }).catch(function (e) { $("grProg").textContent = e.message; });
   }
   function applyTicked() {
-    var keys = [].filter.call(document.querySelectorAll(".grTick, .grTickG, .grTickM"), function (c) { return c.checked; })
+    var keys = [].filter.call(document.querySelectorAll(".grTick, .grTickG, .grTickM, .grTickA"), function (c) { return c.checked; })
       .map(function (c) { return GR.props[+c.dataset.i].key; });
     if (!keys.length) { banner("Tick the suggestions to apply first."); return; }
     if (window.S && S.dirty) { banner("Save or reload the glossary first."); return; }
-    var nm = document.querySelectorAll(".grTickM:checked").length;
-    if (!confirm("Apply " + keys.length + " suggestion(s) to the glossary?" + (nm ? " " + nm + " of them merge an entry into another character (the entry is removed)." : "") + " A backup is saved first.")) return;
+    var nm = document.querySelectorAll(".grTickM:checked").length, na = document.querySelectorAll(".grTickA:checked").length;
+    if (!confirm("Apply " + keys.length + " suggestion(s) to the glossary?" + (nm ? " " + nm + " of them merge an entry into another character (the entry is removed)." : "") +
+      (na ? " " + na + " of them add an entry as an alias of another character (the row is removed, the name is kept as an alias)." : "") + " A backup is saved first.")) return;
     api("POST", base() + "/apply", { keys: keys }).then(function (j) {
       var r = j.result;
-      banner("Applied: " + r.remove + " removed, " + r.rename + " renamed, " + r.merged + " merged into an existing entry, " + r.fix_gender + " gender fixed" +
+      banner("Applied: " + r.remove + " removed, " + r.rename + " renamed, " + (r.alias || 0) + " added as aliases, " + r.merged + " merged into an existing entry, " + r.fix_gender + " gender fixed" +
         (r.skipped ? ", " + r.skipped + " skipped (changed since the review, or kept by the program's name check)" : "") + ". Backup: glossary_backups/" + r.backup, "info");
       GR.sig = null;
       if (typeof loadGlossary === "function") loadGlossary();

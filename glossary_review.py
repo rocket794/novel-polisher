@@ -24,6 +24,12 @@ import polisher as P
 # ("Helian Rongjiu") ran until that 900 s timeout, and Stop had to wait for the running call.
 REVIEW_TIMEOUT = 240          # seconds for one entry (whole answer)
 REVIEW_NUM_PREDICT = 3000     # max tokens (thinking + answer) per entry, so a runaway think cannot run to the timeout
+# 1.4.2: two passes. Root cause of the 6+ hour review on mum's PC: every entry was one call to qwen3:8b WITH thinking
+# (about 14 s each), while about two thirds of the answers were a plain "keep". Pass 1 now asks without thinking (gpt-oss:
+# think "low") with a small token cap; a readable "keep" is accepted. Only a change (rename / remove / fix_gender), an
+# unreadable or cut-off answer, or a timeout goes to pass 2, which is the 1.4.1 call with thinking on.
+REVIEW_FAST_NUM_PREDICT = 700  # max tokens for the fast pass (the answer is one short JSON object)
+REVIEW_FAST_TIMEOUT = 90       # seconds for the fast pass; on a timeout the entry goes to the thinking pass
 
 
 def _log(msg):
@@ -102,7 +108,8 @@ ACTIONS = ("keep", "rename", "remove", "fix_gender")
 SAVE_EVERY = 5
 
 REVIEW = {"running": False, "slug": None, "state": "idle", "model": "", "think": None, "done": 0, "total": 0,
-          "current": "", "message": "", "last_error": "", "started": None, "finished": None, "eta_sec": None}
+          "current": "", "message": "", "last_error": "", "started": None, "finished": None, "eta_sec": None,
+          "run_code_kept": 0, "run_code_removed": 0, "run_fast": 0, "run_thinking": 0}
 _STOP = threading.Event()
 _THREAD = None
 
@@ -523,8 +530,9 @@ def check_rename(r, c, idx):
     return out
 
 
-def review_chat(settings, system, user, model, think, num_predict=REVIEW_NUM_PREDICT):
-    """One review call, streamed, so Stop can close it and the total time is limited to REVIEW_TIMEOUT."""
+def review_chat(settings, system, user, model, think, num_predict=REVIEW_NUM_PREDICT, timeout=None):
+    """One review call, streamed, so Stop can close it and the total time is limited to timeout (REVIEW_TIMEOUT)."""
+    limit = int(timeout or REVIEW_TIMEOUT)
     url = (settings.get("ollama_url") or "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
     options = {"temperature": 0.2, "num_ctx": int(settings.get("num_ctx", 16384))}
     if num_predict:
@@ -539,20 +547,20 @@ def review_chat(settings, system, user, model, think, num_predict=REVIEW_NUM_PRE
     t0 = time.time()
     content, done_reason = "", ""
     try:
-        r = urllib.request.urlopen(req, timeout=REVIEW_TIMEOUT)
+        r = urllib.request.urlopen(req, timeout=limit)
     except urllib.error.HTTPError as e:
         raise RuntimeError("Ollama answered HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace")))
     except urllib.error.URLError as e:
         if isinstance(e.reason, (TimeoutError, __import__("socket").timeout)):
-            raise ReviewTimeout("timed out after %d s" % REVIEW_TIMEOUT)
+            raise ReviewTimeout("timed out after %d s" % limit)
         raise OllamaDown("cannot reach Ollama (%s)" % e.reason)
     _REQ["resp"] = r
     try:
         for raw in r:
             if _STOP.is_set() or _REQ["cancelled"]:
                 raise ReviewCancelled()
-            if time.time() - t0 > REVIEW_TIMEOUT:
-                raise ReviewTimeout("timed out after %d s" % REVIEW_TIMEOUT)
+            if time.time() - t0 > limit:
+                raise ReviewTimeout("timed out after %d s" % limit)
             raw = raw.strip()
             if not raw:
                 continue
@@ -573,7 +581,7 @@ def review_chat(settings, system, user, model, think, num_predict=REVIEW_NUM_PRE
         if _STOP.is_set() or _REQ["cancelled"]:
             raise ReviewCancelled()
         if isinstance(e, (TimeoutError, __import__("socket").timeout)) or "timed out" in str(e):
-            raise ReviewTimeout("timed out after %d s" % REVIEW_TIMEOUT)
+            raise ReviewTimeout("timed out after %d s" % limit)
         raise
     finally:
         _REQ["resp"] = None
@@ -596,11 +604,159 @@ def code_decision(c):
             "reason": "Not a name (%s). Decided by the program, without the model." % why}
 
 
-def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=None):
+# ---------------------------------------------------------------- 1.4.2: obvious clean names are kept by code
+# Root cause of most of the review time: the model was asked about every entry, also about ordinary, well-attested
+# names with nothing to fix. The program now keeps such an entry itself, without a model call, but only when nothing
+# about it could need a change: a clean 1-3 word name, seen at least 3 times, no other entry or alias spelled nearly the
+# same (so split or joined spellings like "He Lianrongjiu" / "Helian Rongjiu" always go to the model), notes without a
+# warning word, no gender timeline, and the program's pronoun count does not dispute the stored gender. Everything else
+# still goes to the model. It is shown as "kept by the program"; nothing in the glossary changes.
+AUTO_KEEP_MIN_SEEN = 3
+_TITLE_ABBR = {"mr.", "mrs.", "ms.", "dr."}
+_NAME_WORD = re.compile(r"^[A-Za-z][A-Za-z'\u2019]*(?:-[A-Za-z][A-Za-z'\u2019]*)*$")
+_RED_FLAG = re.compile(
+    r"\b(?:alias|aka|a\.k\.a|also\s+(?:called|known)|same\s+(?:as|person|character)|duplicate|typo|misspel\w*|spelling|"
+    r"possibly|maybe|perhaps|unclear|uncertain|unknown|not\s+a\s+name|not\s+named|unnamed|nameless|generic|"
+    r"title|nickname|refers?\s+to|mistransl\w*|translation|"
+    r"gender|disguis\w*|cross-?dress\w*|actually|pretend\w*|"
+    r"place|location|village|town|city|county|province|country|kingdom|empire|dynasty|era|period|year|season|festival|"
+    r"street|road|mountain|river|lake|sea|island|forest|valley|palace|mansion|manor|residence|courtyard|hall|temple|"
+    r"building|house|shop|store|restaurant|inn|tavern|hotel|company|corporation|factory|school|academy|hospital|"
+    r"sect|clan|family|tribe|group|team|army|organi[sz]ation|gang|guild|society|faction|"
+    r"item|artifact|artefact|object|weapon|sword|blade|treasure|pill|elixir|medicine|potion|herb|plant|flower|tree|fruit|"
+    r"food|dish|skill|technique|art|spell|method|formation|system|space|realm|level|rank|"
+    r"animal|beast|creature|pet|dog|cat|bird|horse|snake|monkey|spirit|ghost|demon|god|deity|"
+    r"brand|product|book|song|game|app|program|robot|ai)\b", re.I)
+
+
+def _plain_name_words(name):
+    """The words of a clean personal name (1-3 words of letters, with hyphens or apostrophes inside a word and an
+    optional Mr./Mrs./Ms./Dr. first), or None when the name has anything else in it."""
+    toks = str(name or "").split()
+    if not 1 <= len(toks) <= 3:
+        return None
+    out = []
+    for i, t in enumerate(toks):
+        if i == 0 and t.lower() in _TITLE_ABBR:
+            out.append(t[:-1])
+            continue
+        if not _NAME_WORD.match(t):
+            return None
+        out.append(t)
+    return out
+
+
+def _one_edit(a, b):
+    """True when a and b differ by exactly one inserted, deleted or changed letter."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1 or a == b:
+        return False
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    i = 0
+    while i < la and a[i] == b[i]:
+        i += 1
+    return a[i + 1:] == b[i + 1:] if la == lb else a[i:] == b[i + 1:]
+
+
+def twin_index(chars):
+    """Letters-only spellings (name, target, aliases) of every character entry, for the near-duplicate check."""
+    out = []
+    for c in chars or []:
+        if not isinstance(c, dict):
+            continue
+        forms = [c.get("name"), c.get("target")] + (list(c.get("aliases") or []) if isinstance(c.get("aliases"), list) else [])
+        for f in forms:
+            k = letters(f)
+            if k:
+                out.append((k, c))
+    return out
+
+
+def has_twin(c, twins):
+    """The other entry's spelling that is nearly the same as one of c's spellings (same letters, one inside the other,
+    or one letter apart), or "" when there is none."""
+    own = [letters(x) for x in [c.get("name"), c.get("target")] + list(c.get("aliases") or []) if letters(x)]
+    for k, o in twins or []:
+        if o is c:
+            continue
+        for n in own:
+            if k == n or _one_edit(k, n):
+                return k
+            if len(k) >= 3 and len(n) >= 3 and (k in n or n in k):
+                return k
+    return ""
+
+
+def _clear_gender(ev):
+    """male / female when the program's count clearly shows it (the same bar as for a gender suggestion), else None."""
+    m, f = int(ev.get("male", 0) or 0), int(ev.get("female", 0) or 0)
+    if m >= 3 and m >= 4 * f:
+        return "male"
+    if f >= 3 and f >= 4 * m:
+        return "female"
+    return None
+
+
+def auto_keep_why(c, ev, twins):
+    """None when the entry needs the model, otherwise the short reason it is an obvious clean name."""
+    if twins is None or not isinstance(c, dict):
+        return None
+    name = str(c.get("name") or "").strip()
+    ws = _plain_name_words(name)
+    if not ws:
+        return None
+    low = [w.lower() for w in ws]
+    real = [w for w in low if w not in _W.TITLE_WORDS]
+    if not real or any(re.sub(r"['\u2019]", "", w) in _W.COMMON_EN for w in real):
+        return None                      # a title or role alone, or an ordinary English word in it
+    if len(letters(name)) < 4:
+        return None                      # too short to tell apart from other names
+    try:
+        seen = int(c.get("seen") or 0)
+    except (TypeError, ValueError):
+        seen = 0
+    if seen < AUTO_KEEP_MIN_SEEN:
+        return None
+    if c.get("gender_changes") or (c.get("target") and P._key(c.get("target")) != P._key(name)):
+        return None
+    if _RED_FLAG.search(str(c.get("notes") or "")):
+        return None
+    if int(ev.get("mentions", 0) or 0) < 2:
+        return None                      # the name is hardly written in the chapters: let the model look
+    if has_twin(c, twins):
+        return None
+    g = P._norm_gender(c.get("gender"))
+    pron = re.sub(r"\s+", "", str(c.get("pronouns") or "").lower())
+    if g in P.GT_DEFAULT_PRONOUNS and pron and pron != P.GT_DEFAULT_PRONOUNS[g]:
+        return None                      # stored pronouns do not match the stored gender
+    clear = _clear_gender(ev)
+    m, f = int(ev.get("male", 0) or 0), int(ev.get("female", 0) or 0)
+    if g in ("male", "female"):
+        own, other = (m, f) if g == "male" else (f, m)
+        if clear and clear != g:
+            return None
+        if other >= 2 and own < 4 * other:
+            return None                  # the count disputes the stored gender
+        gtxt = "gender %s fits the text (%d %s, %d other signs)" % (g, own, g, other)
+    elif g == "nonbinary" or not g or g == "unknown":
+        if clear:
+            return None                  # gender unknown/nonbinary but the text clearly shows male or female
+        gtxt = "gender %s, the text shows no clear gender" % (g or "unknown")
+    else:
+        return None
+    return "Clean name seen %d times, no similar spelling in the glossary, %s." % (seen, gtxt)
+
+
+def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=None, twins=None):
     code = code_decision(c)
     if code:
         return code
     ev = gender_evidence(slug, c, names_rx)
+    why = auto_keep_why(c, ev, twins)      # 1.4.2: obvious clean names, no model call
+    if why:
+        return {"action": "keep", "new_name": "", "gender": "", "pronouns": "", "by_code": True,
+                "reason": "Kept by the program, without the model: " + why, "ev": _ev_small(ev)}
     snips = [snippet(slug, c.get("first_ch"), c.get("name") or "", width=700)]
     for ch, ex in ev.get("snips", [])[:2]:
         snips.append("[chapter %s] %s" % (ch, ex))
@@ -610,6 +766,20 @@ def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=No
                                            "chapter": c.get("first_ch") or "?",
                                            "evidence": evidence_text(ev, c),
                                            "snippet": "\n...\n".join(snips)})
+    fast_note = ""
+    if think is not None:
+        # 1.4.2 pass 1: no thinking (True -> False; an effort level like gpt-oss "medium"/"high" -> "low")
+        fast_think = False if think is True else ("low" if isinstance(think, str) else False)
+        try:
+            content, done_reason = review_chat(settings, _text(prompts, "system"), user, model, fast_think,
+                                               num_predict=REVIEW_FAST_NUM_PREDICT, timeout=REVIEW_FAST_TIMEOUT)
+            res = None if done_reason == "length" else _normalize(P._parse_json_obj(content), c)
+            if res and res.get("action") == "keep":
+                res["pass"] = "fast"
+                return gate_gender(res, c, ev)
+            fast_note = (res or {}).get("action") or ("cut off" if done_reason == "length" else "unreadable")
+        except ReviewTimeout:
+            fast_note = "timeout"
     err = ""
     for attempt in range(2):
         content, done_reason = review_chat(settings, _text(prompts, "system"), user, model, think,
@@ -618,6 +788,9 @@ def review_one(settings, prompts, model, think, book_title, slug, c, names_rx=No
             continue          # cut off by the token cap: try once more without the cap
         res = _normalize(P._parse_json_obj(content), c)
         if res:
+            if think is not None:
+                res["pass"] = "thinking"
+                res["fast_answer"] = fast_note
             return gate_gender(res, c, ev)
         err = "unreadable answer: %s" % (content or "")[:160]
     # 1.3.7: a refusal or garbled reply twice: the entry is marked "skipped" and left unchanged (not retried on resume)
@@ -642,12 +815,20 @@ def status(slug):
         autos = [c for c in gl.get("characters", []) if c.get("auto")]
         applied = set(st.get("applied", []))
         props, reviewed_now, skipped_now = [], 0, 0
+        code_kept, code_removed, by_model = 0, 0, 0
         for k, r in st.get("reviewed", {}).items():
             c = by.get(k)
             if c and r.get("snapshot") == _snap(c):
                 r = check_rename(r, c, idx)     # 1.4.1: also results saved by 1.4.0 (shown, not rewritten in the file)
                 if c.get("auto"):
                     reviewed_now += 1
+                    if r.get("by_code"):        # 1.4.2: how many were decided by the program vs checked by the model
+                        if r.get("action") == "keep":
+                            code_kept += 1
+                        else:
+                            code_removed += 1
+                    elif r.get("action") != "skipped":
+                        by_model += 1
                 if r.get("action") == "skipped":
                     skipped_now += 1
                 elif r.get("action") != "keep" and k not in applied:
@@ -664,7 +845,8 @@ def status(slug):
                               "first_ch": c.get("first_ch")})
         skips.sort(key=lambda x: (int(x.get("first_ch") or 0), x["name"].lower()))
         out.update({"proposals": props, "gender_dropped_total": dropped, "skipped_list": skips, "auto_total": len(autos), "reviewed_total": reviewed_now,
-                    "skipped_total": skipped_now, "saved_model": st.get("model", ""), "updated": st.get("updated")})
+                    "skipped_total": skipped_now, "saved_model": st.get("model", ""), "updated": st.get("updated"),
+                    "code_kept_total": code_kept, "code_removed_total": code_removed, "model_total": by_model})
     return out
 
 
@@ -754,14 +936,17 @@ def _worker(slug, model):
         st["model"] = model
         gl = P.load_glossary(slug)
         idx = name_index(gl.get("characters", []))     # 1.4.1: rename check
+        twins = twin_index(gl.get("characters", []))   # 1.4.2: near-duplicate check for the code auto-keep
         todo = []
         for c in gl.get("characters", []):
             k = P._key(c.get("name"))
             r = st["reviewed"].get(k)
             if c.get("auto") and not (r and r.get("snapshot") == _snap(c)):
                 todo.append(c)
-        REVIEW.update({"total": len(todo), "message": "reviewing %d entries with %s%s" % (
-            len(todo), model, {None: " (no thinking)", True: " (thinking)", "high": " (thinking: high)"}.get(think, ""))})
+        REVIEW.update({"total": len(todo), "run_code_kept": 0, "run_code_removed": 0, "run_fast": 0, "run_thinking": 0,
+                       "message": "reviewing %d entries with %s%s" % (
+            len(todo), model, {None: " (no thinking)", True: " (quick answer first, thinks only when it suggests a change)",
+                               "high": " (quick answer first, thinks only when it suggests a change)"}.get(think, ""))})
         t0, done, fails, since_save = time.time(), 0, 0, 0
         for c in todo:
             if _STOP.is_set():
@@ -773,8 +958,14 @@ def _worker(slug, model):
                 think_use = think
             t_entry = time.time()
             try:
-                res = review_one(settings, prompts, model, think_use, book_title, slug, c)
+                res = review_one(settings, prompts, model, think_use, book_title, slug, c, twins=twins)
                 res = check_rename(res, c, idx)      # 1.4.1: the program decides spacing fix / merge / keep
+                if res.get("by_code"):
+                    REVIEW["run_code_kept" if res.get("action") == "keep" else "run_code_removed"] += 1
+                elif res.get("pass") == "fast":
+                    REVIEW["run_fast"] += 1
+                elif res.get("pass") == "thinking":
+                    REVIEW["run_thinking"] += 1
                 fails = 0
             except ReviewCancelled:
                 break

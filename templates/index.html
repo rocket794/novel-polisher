@@ -816,8 +816,8 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     fetch("/api/glossary_review/model_info?model=" + encodeURIComponent(m) + "&slug=" + encodeURIComponent(slug())).then(function (r) { return r.json(); }).then(function (j) {
       if ($("grModel").value !== m) return;
       var t = j.think;
-      $("grHint").textContent = t === "high" ? "This model thinks before it answers (set to: think hard). Good for this job; slower."
-        : t === true ? "This model thinks before it answers. Good for this job; slower."
+      $("grHint").textContent = t === "high" ? "This model can think before it answers. It gives a quick answer first and only thinks when that answer suggests a change (1.4.2)."
+        : t === true ? "This model can think before it answers. It gives a quick answer first and only thinks when that answer suggests a change (1.4.2)."
         : "This model cannot think before answering (Mistral Small is one of these). A thinking model such as gpt-oss, qwen3 or magistral gives better answers here.";
     }).catch(function () { $("grHint").textContent = ""; });
   }
@@ -920,6 +920,11 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     var t = "Reviewed " + (j.reviewed_total || 0) + " of " + (j.auto_total || 0) + " automatic characters.";
     if (run) t += " Now: " + (j.current || "...") + " (" + j.done + "/" + j.total + " this run" + (j.eta_sec != null ? ", about " + fmtTime(j.eta_sec) + " left" : "") + ").";
     if (j.message && j.slug === slug()) t += " " + j.message + ".";
+    /* 1.4.2: how many entries the program decided itself and how many the model checked */
+    if (j.code_kept_total || j.code_removed_total || j.model_total) {
+      t += " " + (j.code_kept_total || 0) + " kept by the program (clean names, no model call), " + (j.code_removed_total || 0) + " not-names found by the program, " + (j.model_total || 0) + " checked by the model.";
+    }
+    if (run && (j.run_fast || j.run_thinking)) t += " This run: " + (j.run_fast || 0) + " quick model answers, " + (j.run_thinking || 0) + " re-checked with thinking.";
     if (j.skipped_total) t += " " + j.skipped_total + " skipped (the model refused or gave an unreadable answer; those entries are unchanged).";
     if (j.last_error && j.slug === slug()) t += " Last error: " + j.last_error;
     $("grProg").textContent = t;

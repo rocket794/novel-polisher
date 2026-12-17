@@ -1,30 +1,29 @@
 {
-  "version": "1.4.1",
-  "tag": "v1.4.1",
+  "version": "1.4.2",
+  "tag": "v1.4.2",
   "released": "2026-12-17",
   "notes": [
-    "Review glossary no longer gives names a makeover. The model is now told to keep nicknames, short names and title forms (like Miss X, Brother X, Mrs. X, Steward X) as they are, and to rename only when the same name is written wrongly (a typo, or a name split or joined in the wrong place).",
-    "The program checks every rename suggestion itself. A name that only changes spacing, hyphens or capitals is a normal rename. A rename into another character that is already in the glossary now shows as \"merge with X?\" in its own group, and \"Tick all\" never ticks those, so different people are never merged by accident. A rename into someone the notes call a relative (for example \"X's younger brother\") is dropped and the entry is kept. This also applies to suggestions from a review you already ran.",
-    "Glossary: automatic terms that would turn a character's name into a title, a nickname or another name (like a name changed to \"Ninth Brother\") are no longer added, and the ones already in the glossary are no longer sent to the model when polishing. Terms you made yourself are kept. The glossary prompt now also says character names are never terms."
+    "Review glossary is much faster. Clear, ordinary names are now kept by the program itself without asking the model: a clean name of 1 to 3 words that appears at least 3 times, has no similar spelling anywhere in the glossary (so split or joined spellings like \"He Lianrongjiu\" and \"Helian Rongjiu\" are always checked by the model), has no warning words in its notes, and whose gender the book's text does not dispute. The review status shows how many entries the program kept and how many the model checked.",
+    "For the entries that still go to the model, it first gives a quick answer without thinking. A plain \"keep\" is accepted right away. Only when the quick answer suggests a change (rename, remove or gender), or is unreadable, is the entry checked again with thinking, the same careful way as in 1.4.1. All the 1.4.1 checks on renames and gender changes still apply."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72788707,
-        "sha256": "a4b76e9875024758377ce78953d176b85e2b7c8429c451391c99684b1cad5344"
+        "size": 72783334,
+        "sha256": "c85fe842d73dfdd5969267ec572295de0bb178286d082cd7d576573f75aa347a"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32333276,
-        "sha256": "8d992120da84ee7739848403c4324fb6a884dbc2fc5772f12df87a65e2291957"
+        "size": 32327627,
+        "sha256": "eb68fb5230890cfe3b58b58fe7c0a88c11bc30eaa9c92795fdd4bd3475d4fb3b"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10809589,
-      "sha256": "086309b311dc1ba1b79ea3d8132f9aa098dc1b31dfca35e23019751fa6756687"
+      "size": 10812008,
+      "sha256": "c791887dc58e6f07a2b0bff30766e9b185ba7f500f94f756e4d18f0803bed5d1"
     }
   }
 }

@@ -1065,7 +1065,7 @@ def set_chapter(slug, num, **fields):
 
 def save_manual_edit(slug, num, text, title=None):
     write_text(pol_path(slug, num), clean_model_text(text, {}))
-    f = {"status": "done", "edited": True, "error": None}
+    f = {"status": "done", "edited": True, "error": None, "condensed": None}   # 1.4.6: a manual edit is reviewed
     if title is not None and title.strip():
         f["polished_title"] = epub_io.bare_title(title.strip())
     set_chapter(slug, num, **f)
@@ -1094,7 +1094,40 @@ def _gblock(section, c):
     return fill(section.get("glossary_block", "\nGLOSSARY:\n{glossary}\n"), c) if c["glossary_raw"] else ""
 
 
-def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part, parts, prev_tail, chapter_num=None):
+# 1.4.6: a finished reply that is shorter than min_length_ratio is accepted as "condensed" when the model only
+# tightened wordy text: it must have ended normally (done_reason "stop"), be at least this share of the source, and
+# end with a finished sentence like the source. Shorter replies, empty replies and cut-off replies still fail.
+CONDENSED_MIN_RATIO = 0.35
+_SENT_END = ".!?…。！？"
+_CLOSERS = "\"'”’»」』)）]"
+_CONDENSED_BAD_STARTS = ("i'm sorry", "i am sorry", "sorry,", "i cannot", "i can't", "i can not", "as an ai",
+                         "summary", "here is a summary", "here's a summary", "here is the summary",
+                         "in summary", "chapter summary")
+
+
+def _ends_sentence(text):
+    t = (text or "").rstrip()
+    while t and t[-1] in _CLOSERS:
+        t = t[:-1].rstrip()
+    return bool(t) and t[-1] in _SENT_END
+
+
+def condensed_ok(src, out):
+    """1.4.6: True when a short finished reply still reads as the whole passage: it ends with a finished sentence
+    (when the source does), and it does not start like a refusal or a summary."""
+    t = (out or "").strip()
+    if not t:
+        return False
+    if _ends_sentence(src) and not _ends_sentence(t):
+        return False
+    if t[-1] in ",;:—–-":
+        return False
+    head = t[:200].lower().lstrip('#* ' + chr(34) + chr(0x201c))
+    return not head.startswith(_CONDENSED_BAD_STARTS)
+
+
+def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part, parts, prev_tail, chapter_num=None,
+                   condensed_out=None):
     sec = prompts.get("polish", {})
     c = _ctx(settings, gl, prompts, chapter_num)
     custom = (settings.get("custom_instructions") or "").strip()
@@ -1117,26 +1150,55 @@ def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part,
             base_temp = float(mode_cfg["temperature"])
         except (TypeError, ValueError):
             pass
+    where = "chapter %s%s" % (chapter_num if chapter_num is not None else "?",
+                             (" part %d/%d" % (part, parts)) if parts > 1 else "")
+    best = None          # 1.4.6: longest finished (done_reason "stop"), non-empty reply rejected only as too short
+    only_short = True    # 1.4.6: every failed attempt was a finished reply that was only too short
+    floor = min(lo, CONDENSED_MIN_RATIO)
     for attempt in range(tries):
         temp = base_temp + 0.1 * attempt
         try:
             out, reason = ollama_chat(settings, system, user, temperature=min(temp, 1.0))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             last_err = "ollama: %s" % e
+            only_short = False
+            log_event("polish attempt %d/%d %s: ollama error: %s" % (attempt + 1, tries, where, e))
             time.sleep(2 + 3 * attempt)
             continue
         out = clean_model_text(out, prompts)
         ow = words(out)
+        ratio = ow / float(src_w)
+        verdict = "ok"
         if not out:
             last_err = "empty reply"
+            verdict = "empty"
+            only_short = False
         elif reason == "length":
             last_err = "reply cut off (context too small?)"
+            verdict = "cut off"
+            only_short = False
         elif src_w >= 40 and ow < src_w * lo:
             last_err = "reply too short (%d of %d words)" % (ow, src_w)
+            verdict = "too short"
+            if reason == "stop" and (best is None or ow > best[1]):
+                best = (out, ow, ratio)
         elif src_w >= 40 and ow > src_w * hi:
             last_err = "reply too long (%d of %d words)" % (ow, src_w)
-        else:
+            verdict = "too long"
+            only_short = False
+        log_event("polish attempt %d/%d %s: %d of %d words, ratio %.2f, done_reason %s, %s"
+                  % (attempt + 1, tries, where, ow, src_w, ratio, reason or "?", verdict))
+        if verdict == "ok":
             return out
+    if only_short and best is not None and best[2] >= floor:
+        if condensed_ok(text, best[0]):
+            log_event("accepted condensed reply (%s: %d of %d words, ratio %.2f, below %.2f but at least %.2f)"
+                      % (where, best[1], src_w, best[2], lo, floor))
+            if condensed_out is not None:
+                condensed_out.append({"words": best[1], "source_words": src_w, "ratio": round(best[2], 2)})
+            return best[0]
+        log_event("condensed reply not accepted (%s: %d of %d words, ratio %.2f): ending looks cut off or it is a "
+                  "refusal or summary" % (where, best[1], src_w, best[2]))
     raise RuntimeError(last_err)
 
 
@@ -1350,13 +1412,13 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
                     save_glossary(slug, gl2, machine=True)
                 gl = gl2
     chunks = chunk_text(src, settings.get("chunk_words", 1400))
-    out_parts, prev_tail = [], ""
+    out_parts, prev_tail, condensed = [], "", []
     for i, chunk in enumerate(chunks, 1):
         _set(current_part=("part %d/%d" % (i, len(chunks))) if len(chunks) > 1 else "text")
         if chunk.strip() == epub_io.SCENE_BREAK:
             out_parts.append(chunk)
             continue
-        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk, i, len(chunks), prev_tail, num)
+        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk, i, len(chunks), prev_tail, num, condensed)
         out_parts.append(pol)
         tail = [p for p in split_paragraphs(pol) if p != epub_io.SCENE_BREAK][-2:]
         prev_tail = "\n\n".join(tail)[-800:]
@@ -1366,7 +1428,7 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
         _set(current_part="title")
         ptitle = polish_title(settings, prompts, gl, raw_title, book_title, num)
     write_text(pol_path(slug, num), text)
-    return text, ptitle
+    return text, ptitle, condensed
 
 
 def _worker(slug, todo):
@@ -1399,12 +1461,13 @@ def _worker(slug, todo):
                 break
             t0 = time.time()
             _set(current_ch=num, message="polishing chapter %d" % num)
-            set_chapter(slug, num, status="working", error=None)
+            set_chapter(slug, num, status="working", error=None, condensed=None)
             try:
-                text, ptitle = _polish_chapter(slug, num, settings, prompts, book_title)
+                text, ptitle, condensed = _polish_chapter(slug, num, settings, prompts, book_title)
                 dt = time.time() - t0
                 fields = {"status": "done", "error": None, "sec": round(dt, 1), "polished_words": words(text),
-                          "polished_at": time.strftime("%Y-%m-%d %H:%M:%S"), "edited": None}
+                          "polished_at": time.strftime("%Y-%m-%d %H:%M:%S"), "edited": None,
+                          "condensed": condensed or None}   # 1.4.6: accepted short (condensed) replies, for review
                 if ptitle:
                     fields["polished_title"] = ptitle
                 set_chapter(slug, num, **fields)

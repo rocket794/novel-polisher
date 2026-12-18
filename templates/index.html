@@ -47,6 +47,7 @@ button:disabled { opacity:.45; cursor:default; }
 .ch .t { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--dim); }
 .dot.done { background:var(--ok); } .dot.error { background:var(--bad); } .dot.working { background:var(--warn); }
+.ch .cond { flex:none; font-size:11px; color:var(--warn); border:1px solid var(--warn); border-radius:4px; padding:0 4px; }
 .viewer { flex:1; display:flex; flex-direction:column; min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:8px; }
 .viewer .head { display:flex; gap:8px; align-items:center; padding:8px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
 .viewer .head .title { flex:1; font-weight:600; min-width:160px; }
@@ -491,7 +492,8 @@ function renderList() {
     if (f !== "all" && !(st === f || (f === "pending" && st === "working"))) return;
     var t = c.polished_title || c.title || "";
     if (q && t.toLowerCase().indexOf(q) < 0 && String(c.num) !== q) return;
-    html.push("<div class='ch" + (S.sel === c.num ? " sel" : "") + "' data-n='" + c.num + "' title='" + esc(c.error || "") + "'><span class='n'>" + c.num + "</span><span class='dot " + esc(st) + "'></span><span class='t'>" + esc(t) + "</span></div>");
+    html.push("<div class='ch" + (S.sel === c.num ? " sel" : "") + "' data-n='" + c.num + "' title='" + esc(c.error || "") + "'><span class='n'>" + c.num + "</span><span class='dot " + esc(st) + "'></span><span class='t'>" + esc(t) + "</span>" +
+      (c.condensed && st === "done" ? "<span class='cond' title='The model shortened this chapter; accepted because the reply finished normally. Worth a look.'>condensed</span>" : "") + "</div>");
   });
   box.innerHTML = html.join("") || "<div class='ch muted'>Nothing here.</div>";
   renderFailed();
@@ -531,7 +533,9 @@ function showChapter(n, quiet) {
     $("vptitle").value = c.polished_title || "";
     $("orig").textContent = (v.original || "").replace(/\[\[SCENE_BREAK\]\]/g, "\n");
     $("pol").value = v.polished || "";
-    $("plbl").textContent = "Polished" + (c.status === "done" ? (c.edited ? " (edited)" : "") : " (" + (c.status || "pending") + ")") + (c.error ? " \u2014 " + c.error : "");
+    $("plbl").textContent = "Polished" + (c.status === "done" ? (c.edited ? " (edited)" : "") : " (" + (c.status || "pending") + ")") + (c.error ? " \u2014 " + c.error : "") +
+      (c.condensed && c.status === "done" ? " \u2014 condensed: the model shortened this chapter (" +
+        c.condensed.map(function (x) { return x.words + " of " + x.source_words + " words"; }).join(", ") + "), please review" : "");
     renderList(); renderJob(S.proj && S.proj.job);
   }).catch(function (e) { banner(e.message); });
 }

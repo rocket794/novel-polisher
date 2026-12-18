@@ -1,13 +1,11 @@
 {
-  "version": "1.4.5",
-  "tag": "v1.4.5",
-  "released": "2026-12-17",
+  "version": "1.4.6",
+  "tag": "v1.4.6",
+  "released": "2026-12-18",
   "notes": [
-    "Audit aliases no longer mistakes an alias spoken in dialogue for another person: when the narration names the character and the dialogue right beside it addresses the same person by the alias (Murong Lingran looked at Helian Rongjiu, \"Ninth Young Master, you said...\"), that sentence is not counted as the two being named together. Only sentences where both names are in the narration count.",
-    "Audit aliases now counts only whole names: a short alias is no longer matched inside a longer name (\"Murong\" in \"Murong Qing\", \"Mu\" in \"Mu Shi\", \"Xiu Mu\" or \"the Mu family\", \"Ling Ran\" in \"Murong Ling Ran\", \"Chunling Township\" in \"Chunling Township Lord\").",
-    "The gender check of Audit aliases uses the same whole-name matching, counts only mentions in the narration, and needs at least 4 clear signs of the other gender, so a few translation slips no longer call an alias the other gender (\"Ling Ran\" and \"Chunling Township\" were called male).",
-    "Split out now gives the new row the alias's own \"seen\" count and first chapter: from its earlier row in a saved glossary backup when there is one, otherwise counted in the book's chapters. Before, it got seen 1 and the main character's first chapter.",
-    "Review glossary: \"Add as alias\" is no longer blocked when a same-letter spelling of the row folds into that same row (\"Azhe\" into \"A Zhe\", \"Wushi\" into \"Wu Shi\", \"A Qing\" into \"Aqing\"), so \"A Zhe\" -> \"Murong Zhe\", \"Wu Shi\" -> \"Wu Chunhong\" and \"Aqing\" -> \"Murong Qing\" are suggested as aliases again."
+    "Chapters that kept failing with \"reply too short\" are now saved instead of failing when the model only tightened wordy text: if every try gave a finished reply (not cut off) that was only too short, the longest of them is accepted as long as it has at least 35% of the source words and ends with a finished sentence like the original. Empty, cut-off or shorter replies still fail.",
+    "A chapter saved this way is marked \"condensed\" in the chapter list and above the polished text, with its word count, so it can be reviewed. Editing and saving the chapter removes the mark.",
+    "The log now shows every polish try of a chapter with its word count, the source word count, the ratio and why the model stopped, and says when a condensed reply was accepted."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",

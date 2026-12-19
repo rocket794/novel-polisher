@@ -226,6 +226,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <input id="custom" placeholder="Custom instructions (optional)">
   <button id="btnScan" class="primary" title="Scan the whole novel first: checks prose quality to recommend a preset and builds a clean character glossary with spelling twins (never overwrites your edits)">Scan Novel</button>
   <button id="btnQC" type="button" title="Run a post-polish Quality Check on polished chapters (code audit + model prose review) to see if the novel is ready to read/listen, needs targeted fixes, or needs a second pass">Quality Check</button>
+  <button id="btnRegenTitles" type="button" title="Regenerate duplicate, missing, or all chapter titles directly from your polished chapter text (never modifies chapter prose)">Regenerate Titles</button>
   <button id="btnStart" class="green">Start / Resume</button>
   <button id="btnStop" class="danger">Stop</button>
   <div class="progress"><div class="track"><div class="fill" id="fill"></div></div><div id="status">Load or upload an EPUB to begin.</div></div>
@@ -233,6 +234,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
 <div id="banner"></div>
 <div id="scanCard" class="scan-card"></div>
 <div id="qcCard" class="scan-card"></div>
+<div id="regenCard" class="scan-card"></div>
 <div id="lanPanel" class="card" style="display:none;margin:10px 14px">
   <h3 style="margin-top:0">Logs on the home network <button id="lanClose" style="float:right">Close</button></h3>
   <p class="muted">Sends this PC's Novel Polisher logs, settings (passwords and keys removed), version info, glossary, review results and chapter status straight to another PC in your home. No book text is sent, and nothing goes over the internet.</p>
@@ -472,7 +474,7 @@ function refresh(full) {
       var n = p.chapters.length;
       $("from").value = 1; $("to").value = n; $("exFrom").value = 1; $("exTo").value = n;
     }
-    renderList(); renderJob(p.job); renderScan(p.scan); renderQC(p.quality_check); renderExports(p.exports || []);
+    renderList(); renderJob(p.job); renderScan(p.scan); renderQC(p.quality_check); renderRegen(p.regen_titles); renderExports(p.exports || []);
   }).catch(function (e) { banner(e.message); });
 }
 /* 1.3.10: "Failed" tab of the chapter list: only chapters with status error, with the error text and retry buttons */
@@ -563,12 +565,14 @@ function renderJob(j) {
   $("status").textContent = parts.join(" \u00b7 ");
   var scanRunning = !!(p && p.scan && p.scan.running);
   var qcRunning = !!(p && p.quality_check && p.quality_check.running);
-  var busy = !!running || scanRunning || qcRunning;
+  var regenRunning = !!(p && p.regen_titles && p.regen_titles.running);
+  var busy = !!running || scanRunning || qcRunning || regenRunning;
   if (p && p.settings && p.settings.polish_input === "polished") parts.push("Pass 2 mode (input: polished text)");
   $("status").textContent = parts.join(" · ");
   $("btnStart").disabled = busy || !p; $("btnStop").disabled = !running; $("btnRepolish").disabled = busy || !S.sel;
   if ($("btnScan")) $("btnScan").disabled = busy || !p;
   if ($("btnQC")) $("btnQC").disabled = busy || !p || !done;
+  if ($("btnRegenTitles")) $("btnRegenTitles").disabled = busy || !p || !done;
   if (running && !S.poll) S.poll = setInterval(function () { refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); }); }, 3000);
   if (!running && S.poll) { clearInterval(S.poll); S.poll = null; if (S.sel && !S.dirty) showChapter(S.sel, true); }
 }
@@ -1069,6 +1073,7 @@ function renderQC(st) {
   var btns = [];
   if (flagged.length) btns.push("<button id='qcRequeueBtn' class='primary'>Re-queue " + flagged.length + " Flagged Chapter" + (flagged.length === 1 ? "" : "s") + "</button>");
   if (glHits > 0) btns.push("<button id='qcGlossaryBtn' class='green'>Open Glossary → Apply to Chapters (" + glHits + " hits)</button>");
+  if (dupTitles > 0) btns.push("<button id='qcRegenDupBtn'>Regenerate Duplicate Titles (" + dupTitles + " ch)</button>");
   if (res.recommended_mode) btns.push("<button id='qcApplyModeBtn'>Apply Preset: " + esc(res.recommended_mode_label || res.recommended_mode) + "</button>");
   if (v === "second_pass" || res.recommended_action === "second_pass_over_polished") {
     btns.push("<button id='qcPass2PolBtn' class='green'>Prepare Pass 2 (Over Polished)</button>");
@@ -1104,6 +1109,8 @@ function renderQC(st) {
   };
   var gb = $("qcGlossaryBtn");
   if (gb) gb.onclick = function () { openTabByName("glossary-page"); };
+  var rdb = $("qcRegenDupBtn");
+  if (rdb) rdb.onclick = function () { startRegenTitles("duplicates"); };
   var am = $("qcApplyModeBtn");
   if (am) am.onclick = function () {
     $("mode").value = res.recommended_mode;
@@ -1142,6 +1149,73 @@ $("btnQC").onclick = function () {
   api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check", { settings: settingsFromUI() })
     .then(function (j) { if (S.proj) S.proj.quality_check = j.quality_check; renderQC(j.quality_check); renderJob(S.proj && S.proj.job); })
     .catch(function (e) { banner(e.message); });
+};
+var REGEN_UI = { poll: null, pickerOpen: false };
+function startRegenTitles(scope) {
+  if (!S.slug) return;
+  if (!$("model").value) { banner("Choose an Ollama model first."); return; }
+  REGEN_UI.pickerOpen = false;
+  banner("");
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/regen-titles", { scope: scope, settings: settingsFromUI() })
+    .then(function (j) { if (S.proj) S.proj.regen_titles = j.regen_titles; renderRegen(j.regen_titles); renderJob(S.proj && S.proj.job); })
+    .catch(function (e) { banner(e.message); });
+}
+function renderRegen(st) {
+  var box = $("regenCard");
+  if (!box) return;
+  var running = !!(st && st.running);
+  if (running && !REGEN_UI.poll) {
+    REGEN_UI.poll = setInterval(function () {
+      if (!S.slug) return;
+      api("GET", "/api/projects/" + encodeURIComponent(S.slug) + "/regen-titles").then(function (s2) {
+        if (S.proj) S.proj.regen_titles = s2;
+        renderRegen(s2);
+        if (!s2.running) {
+          clearInterval(REGEN_UI.poll); REGEN_UI.poll = null;
+          refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); });
+        }
+      }).catch(function () {});
+    }, 2000);
+  } else if (!running && REGEN_UI.poll) {
+    clearInterval(REGEN_UI.poll); REGEN_UI.poll = null;
+  }
+  if (running) {
+    box.className = "scan-card on";
+    box.innerHTML = "<div class='scan-row'><strong>Regenerating chapter titles…</strong> " +
+      "<span class='scan-badge'>" + (st.done || 0) + " / " + (st.total || 0) + "</span>" +
+      "<span class='muted'>" + esc(st.message || "") + "</span>" +
+      "<span style='flex:1'></span><button id='regenStopBtn' class='danger'>Stop</button></div>";
+    var sb = $("regenStopBtn");
+    if (sb) sb.onclick = function () { api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/regen-titles/stop", {}).then(function (j) { renderRegen(j.regen_titles); }); };
+    return;
+  }
+  if (REGEN_UI.pickerOpen) {
+    box.className = "scan-card on";
+    box.innerHTML = "<div class='scan-row'><strong>Regenerate Chapter Titles</strong> " +
+      "<span class='muted'>Generates fresh 3–6 word titles from your existing polished chapter text (never modifies chapter prose).</span></div>" +
+      "<div class='scan-row'>" +
+        "<button id='regenDupGo' class='primary'>Duplicate / Missing Titles Only</button>" +
+        "<button id='regenAllGo'>All Polished Chapters</button>" +
+        "<button id='regenCancelBtn'>Cancel</button>" +
+      "</div>";
+    $("regenDupGo").onclick = function () { startRegenTitles("duplicates"); };
+    $("regenAllGo").onclick = function () { if (confirm("Regenerate titles for ALL polished chapters from their polished text?")) startRegenTitles("all"); };
+    $("regenCancelBtn").onclick = function () { REGEN_UI.pickerOpen = false; renderRegen(st); };
+    return;
+  }
+  if (st && st.slug === S.slug && (st.state === "done" || st.state === "stopped" || st.state === "error") && st.message) {
+    box.className = "scan-card on";
+    box.innerHTML = "<div class='scan-row'><strong>Regenerate Titles:</strong> <span class='muted'>" + esc(st.error || st.message) + "</span>" +
+      "<span style='flex:1'></span><button id='regenHideBtn'>Hide</button></div>";
+    $("regenHideBtn").onclick = function () { st.message = ""; st.error = ""; renderRegen(st); };
+    return;
+  }
+  box.className = "scan-card"; box.innerHTML = "";
+}
+$("btnRegenTitles").onclick = function () {
+  if (!S.slug) return;
+  REGEN_UI.pickerOpen = !REGEN_UI.pickerOpen;
+  renderRegen(S.proj && S.proj.regen_titles);
 };
 loadPresets().then(loadModels).then(function () { return loadProjects(); }).catch(function (e) { banner(e.message); });
 </script>

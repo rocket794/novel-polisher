@@ -133,6 +133,7 @@ def api_project(slug):
                     "glossary_counts": {"characters": len(gl["characters"]), "terms": len(gl["terms"])},
                     "scan": P.scan_status(slug),
                     "quality_check": P.quality_check_status(slug),
+                    "regen_titles": P.regen_titles_status(slug),
                     "exports": P.list_exports(slug)})
 
 
@@ -211,6 +212,32 @@ def api_qc_prepare_pass2(slug):
     except RuntimeError as e:
         return err(e, 409)
     return jsonify({"ok": True, "result": res})
+
+
+@app.get("/api/projects/<slug>/regen-titles")
+def api_regen_titles_status(slug):
+    _proj_or_404(slug)
+    return jsonify(P.regen_titles_status(slug))
+
+
+@app.post("/api/projects/<slug>/regen-titles")
+def api_regen_titles_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    scope = str(d.get("scope") or "duplicates").strip().lower()
+    try:
+        st = P.start_regen_titles(slug, scope=scope)
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "regen_titles": st})
+
+
+@app.post("/api/projects/<slug>/regen-titles/stop")
+def api_regen_titles_stop(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "regen_titles": P.stop_regen_titles()})
 
 
 @app.post("/api/projects/<slug>/start")

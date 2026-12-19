@@ -1,30 +1,32 @@
 {
-  "version": "1.5.3",
-  "tag": "v1.5.3",
+  "version": "1.5.4",
+  "tag": "v1.5.4",
   "released": "2026-12-19",
   "notes": [
-    "Post-Polish Quality Check: run a fast Quality Check on polished chapters (whole-book code audit for errors, condensed/ratio outliers, CJK, LLM preambles, duplicate titles, and ununified glossary hits + 1-call model prose review) to see whether the book is Ready to Read, needs Targeted Fixes, or needs a Second Pass.",
-    "One-click Re-queue Flagged Chapters and Pass 2 over already-polished text: reset only flagged chapters to pending, jump to Glossary -> Apply to Chapters for instant name/term fixes, or prepare a second polishing pass over existing polished text (never modifying raw source chapters).",
-    "Titled Western name fix in Clean Glossary: human title/rank + capitalized proper name (e.g. 'General Brian', 'Captain Jack') is preserved when capitalized in the book with no lowercase occurrences, while pure monster/role labels remain blocked."
+    "Chapter-matched glossary in prompts: polishing, title generation, and glossary extraction now prioritize every character (name, target, or alias) and term appearing in the current passage before padding with top main-cast entries, so returning characters in long novels never drop out of the prompt.",
+    "Pre-normalize safe spelling twins & terms before LLM: safe whole-word glossary replacements (excluding generic words) are applied in memory to each chunk before polishing so the model sees consistent canonical spellings right away (raw source files are never modified).",
+    "Cross-chapter continuity tail: Part 1 of Chapter N now receives the last 2-3 sentences of Chapter N-1's polished text as continuity context, keeping mid-conversation and mid-battle chapter breaks smooth.",
+    "One-speaker-per-paragraph dialogue formatting: added a prompt rule for Full MTL / Light Polish plus a conservative post-pass that splits clear back-to-back distinct-speaker quotes onto separate paragraphs for clearer reading and TTS.",
+    "Regenerate Titles utility: fix duplicate, missing, or all chapter titles directly from existing polished chapter text without re-polishing any prose (available in the top bar and inside Quality Check when duplicate titles are found)."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72894407,
-        "sha256": "30953f7aae95ac6b56d96971c8e70d1babfab7dabd315373241c42cc209d7699"
+        "size": 72834515,
+        "sha256": "36665d4bb54178bc7a02f3ea2368dee416dd89eb595c350705b18a394651a351"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32436306,
-        "sha256": "6701814add8b992f26a1aeaea08d2081c37add72d75199677794fce08c923f26"
+        "size": 32378296,
+        "sha256": "e9a77cd41b85d291196187ceaf0ec31095ef59105c473103003899908aa72a29"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10811887,
-      "sha256": "727941fadf9d86df7a6d93e6863ec50d7ebb650fa90b5b1d7b4c1808cf5dffd5"
+      "size": 10811899,
+      "sha256": "5af46b5d686a61c0ecfb19a0a3e31751bf7c066cacfaf23000adb795b1db277e"
     }
   }
 }

@@ -388,16 +388,48 @@ def term_renames_character(t, names):
     return bool(tgt) and src != tgt and src in names
 
 
-def glossary_summary(gl, settings, chapter=None, prompts=None, rule=True):
+def _term_in_text(term, text_lower):
+    s = (term or "").strip().lower()
+    if not s or len(s) < 2 or s not in text_lower:
+        return False
+    return bool(re.search(r"(?<![a-z0-9_])" + re.escape(s) + r"(?![a-z0-9_])", text_lower))
+
+
+def glossary_summary(gl, settings, chapter=None, prompts=None, rule=True, text=None):
     """Glossary lines for a prompt. chapter = the chapter being polished: characters whose gender changes get the
-    pronouns valid for THAT chapter (an early chapter keeps the old gender). chapter=None gives the latest state."""
+    pronouns valid for THAT chapter (an early chapter keeps the old gender). chapter=None gives the latest state.
+    1.5.4: when text is provided, prioritize every character (name/target/alias) and term (source/target) appearing
+    in text first, then pad with top main-cast characters and terms up to the prompt cap."""
     maxc = int(settings.get("glossary_inject_max_characters", 60))
     maxt = int(settings.get("glossary_inject_max_terms", 60))
     order = lambda c: (0 if not c.get("auto") else 1, -int(c.get("seen", 1) or 1))
     corder = lambda c: (0 if c.get("gender_changes") else 1,) + order(c)
-    chars = sorted(gl.get("characters", []), key=corder)[:maxc]
+    all_chars = sorted(gl.get("characters", []), key=corder)
     names = character_names(gl)       # 1.4.1: automatic terms that rename a character are left out of the prompt
-    terms = sorted([t for t in gl.get("terms", []) if not term_renames_character(t, names)], key=order)[:maxt]
+    all_terms = sorted([t for t in gl.get("terms", []) if not term_renames_character(t, names)], key=order)
+    if text:
+        tl = text.lower()
+        matched_c, other_c = [], []
+        for c in all_chars:
+            forms = [c.get("name"), c.get("target")] + (list(c.get("aliases") or []) if isinstance(c.get("aliases"), list) else [])
+            if any(_term_in_text(f, tl) for f in forms if f):
+                matched_c.append(c)
+            else:
+                other_c.append(c)
+        pad_c = max(0, min(maxc - len(matched_c), 10))
+        chars = matched_c + other_c[:pad_c]
+
+        matched_t, other_t = [], []
+        for t in all_terms:
+            if _term_in_text(t.get("source"), tl) or _term_in_text(t.get("target"), tl):
+                matched_t.append(t)
+            else:
+                other_t.append(t)
+        pad_t = max(0, min(maxt - len(matched_t), 10))
+        terms = matched_t + other_t[:pad_t]
+    else:
+        chars = all_chars[:maxc]
+        terms = all_terms[:maxt]
     lines, changing = [], False
     for c in chars:
         bits = [(c.get("name") or "").strip()]
@@ -1410,11 +1442,11 @@ def chapter_view(slug, num):
 
 # ---------------------------------------------------------------- prompt building
 
-def _ctx(settings, gl, prompts, chapter=None, rule=True):
+def _ctx(settings, gl, prompts, chapter=None, rule=True, text=None):
     modes, names = prompts.get("modes", {}), prompts.get("name_styles", {})
     mode = modes.get(settings.get("mode")) or next(iter(modes.values()), {"instructions": ""})
     ns = names.get(settings.get("name_style")) or next(iter(names.values()), {"instructions": ""})
-    gsum = glossary_summary(gl, settings, chapter, prompts, rule)
+    gsum = glossary_summary(gl, settings, chapter, prompts, rule, text=text)
     return {"mode_instructions": mode.get("instructions", ""), "name_instructions": ns.get("instructions", ""),
             "glossary": gsum or "(empty)", "glossary_raw": gsum}
 
@@ -1458,7 +1490,7 @@ def condensed_ok(src, out):
 def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part, parts, prev_tail, chapter_num=None,
                    condensed_out=None):
     sec = prompts.get("polish", {})
-    c = _ctx(settings, gl, prompts, chapter_num)
+    c = _ctx(settings, gl, prompts, chapter_num, text=text)
     custom = (settings.get("custom_instructions") or "").strip()
     c["glossary_block"] = _gblock(sec, c)
     c["custom_block"] = fill(sec.get("custom_block", ""), {"custom": custom}) if custom else ""
@@ -1599,10 +1631,11 @@ def _clean_generated_title(out, book_title="", recent_titles=None):
     return line
 
 
-def polish_title(settings, prompts, gl, raw_title, book_title="", chapter_num=None, polished_text="", recent_titles=None):
+def polish_title(settings, prompts, gl, raw_title, book_title="", chapter_num=None, polished_text="", recent_titles=None,
+                 force_from_text=False):
     raw = strip_book_title(raw_title, book_title)
-    bare = strip_book_title(epub_io.bare_title(raw), book_title)
-    c = _ctx(settings, gl, prompts, chapter_num)
+    bare = "" if force_from_text else strip_book_title(epub_io.bare_title(raw), book_title)
+    c = _ctx(settings, gl, prompts, chapter_num, text=polished_text or raw_title)
     c["glossary_block"] = _gblock(prompts.get("polish", {}), c)
     if bare:
         sec = prompts.get("title", {})
@@ -1653,8 +1686,8 @@ GLOSSARY_ALIAS_RULE = (
 
 def extract_glossary(settings, prompts, gl, chapter_title, text, chapter_num=None):
     sec = prompts.get("glossary", {})
-    c = _ctx(settings, gl, prompts, chapter_num, rule=False)
     n = int(settings.get("glossary_source_chars", 9000))
+    c = _ctx(settings, gl, prompts, chapter_num, rule=False, text=text[:n])
     vals = {"glossary": c["glossary"], "chapter_title": chapter_title, "text": text[:n], "name_instructions": c["name_instructions"]}
     system = fill(sec.get("system", ""), vals)
     ar = sec.get("alias_rule") if isinstance(sec.get("alias_rule"), str) and sec.get("alias_rule").strip() else GLOSSARY_ALIAS_RULE
@@ -1816,18 +1849,20 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
                 if merge_glossary(gl2, found, num, src):
                     save_glossary(slug, gl2, machine=True)
                 gl = gl2
+    pre_rx, pre_lut = _get_prenorm_engine(slug, gl)
     chunks = chunk_text(src, settings.get("chunk_words", 1400))
-    out_parts, prev_tail, condensed = [], "", []
+    out_parts, prev_tail, condensed = [], _prev_chapter_tail(slug, proj, num), []
     for i, chunk in enumerate(chunks, 1):
         _set(current_part=("part %d/%d" % (i, len(chunks))) if len(chunks) > 1 else "text")
         if chunk.strip() == epub_io.SCENE_BREAK:
             out_parts.append(chunk)
             continue
-        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk, i, len(chunks), prev_tail, num, condensed)
+        chunk_in = pre_rx.sub(lambda m: pre_lut[m.group(0)]["target"], chunk) if pre_rx is not None else chunk
+        pol = polish_passage(settings, prompts, gl, book_title, epub_io.bare_title(raw_title) or raw_title, chunk_in, i, len(chunks), prev_tail, num, condensed)
         out_parts.append(pol)
         tail = [p for p in split_paragraphs(pol) if p != epub_io.SCENE_BREAK][-2:]
         prev_tail = "\n\n".join(tail)[-800:]
-    text = clean_model_text("\n\n".join(out_parts), {})
+    text = split_dialogue_speakers(clean_model_text("\n\n".join(out_parts), {}))
     ptitle = ""
     if settings.get("polish_titles"):
         _set(current_part="title")
@@ -3159,3 +3194,208 @@ def prepare_pass2(slug, mode=None, input_source="polished"):
         log_event("prepare_pass2 (%s): mode=%s, input=%s, reset=%d chapters"
                   % (slug, settings.get("mode"), input_source, reset_cnt))
         return {"reset_chapters": reset_cnt, "mode": settings.get("mode"), "polish_input": input_source, "settings": settings}
+
+
+# ---------------------------------------------------------------- 1.5.4: Pre-norm cache, continuity tail, dialogue split & Regenerate Titles
+_PRENORM_CACHE = {}  # slug -> (mtime, rx, lut)
+
+
+def _get_prenorm_engine(slug, gl):
+    """1.5.4: Cached safe longest-first whole-word replacement engine for pre-normalizing chunks in memory
+    before Ollama sees them (never touches raw source files on disk)."""
+    gp = pdir(slug) / "glossary.json"
+    try:
+        mt = gp.stat().st_mtime if gp.is_file() else 0.0
+    except OSError:
+        mt = 0.0
+    cached = _PRENORM_CACHE.get(slug)
+    if cached and cached[0] == mt:
+        return cached[1], cached[2]
+    rules = build_glossary_replace_rules(gl, stats=book_word_stats(slug, gl))
+    rx, lut = _compile_replace_engine(rules)
+    _PRENORM_CACHE[slug] = (mt, rx, lut)
+    return rx, lut
+
+
+def _prev_chapter_tail(slug, proj, num, max_chars=420):
+    """1.5.4: Extract the last 2-3 sentences from Chapter num-1's polished text for cross-chapter continuity."""
+    if int(num) <= 1:
+        return ""
+    prev_num = int(num) - 1
+    prev_ch = next((c for c in (proj.get("chapters") or []) if int(c.get("num") or 0) == prev_num), None)
+    if not prev_ch or prev_ch.get("status") != "done":
+        return ""
+    p = pol_path(slug, prev_num)
+    if not p.is_file():
+        return ""
+    txt = read_text(p).strip()
+    if not txt:
+        return ""
+    paras = [x.strip() for x in split_paragraphs(txt) if x.strip() and x.strip() != epub_io.SCENE_BREAK]
+    if not paras:
+        return ""
+    tail = "\n\n".join(paras[-2:])
+    if len(tail) > max_chars:
+        cut = tail[-max_chars:]
+        # Trim to start of a sentence if possible
+        m = re.search(r"(?:[.!?…][\"'\u201d\u2019]?)\s+", cut)
+        if m and m.end() < len(cut) - 60:
+            cut = cut[m.end():]
+        tail = cut.strip()
+    if not tail:
+        return ""
+    return "[End of previous chapter — continuity context only, do NOT repeat]\n" + tail
+
+
+_DIALOGUE_SPLIT_RE = re.compile(r'([.!?…]["\u201d])[ \t]+(["\u201c][A-Za-z])')
+
+
+def split_dialogue_speakers(text):
+    """1.5.4: Conservative one-speaker-per-paragraph post-pass. Splits only clear back-to-back distinct-speaker
+    quotes on the same line (e.g. '"Wait!" "No, run!"') with no dialogue tag in between, while leaving
+    '"Wait," he said. "Don\'t go!"' untouched on one paragraph."""
+    if not text:
+        return text
+    out = []
+    for para in split_paragraphs(text):
+        if para == epub_io.SCENE_BREAK:
+            out.append(para)
+            continue
+        out.append(_DIALOGUE_SPLIT_RE.sub(r"\1\n\n\2", para))
+    return "\n\n".join(out)
+
+
+REGEN_TITLES_JOB = {"running": False, "slug": None, "done": 0, "total": 0, "updated": 0, "scope": "duplicates",
+                    "state": "idle", "message": "", "error": ""}
+_REGEN_STOP = threading.Event()
+_REGEN_THREAD = None
+
+
+def _regen_busy():
+    with _LOCK:
+        return "title regeneration is running" if REGEN_TITLES_JOB.get("running") else ""
+
+
+BUSY_CHECKS.append(_regen_busy)
+
+
+def regen_titles_status(slug=None):
+    with _LOCK:
+        j = dict(REGEN_TITLES_JOB)
+    if slug and j.get("running") and j.get("slug") != slug:
+        j["other_running"] = True
+        j["other_slug"] = j.get("slug")
+        j["running"] = False
+    return j
+
+
+def _regen_set(**kw):
+    with _LOCK:
+        REGEN_TITLES_JOB.update(kw)
+
+
+def _target_regen_chapters(proj, scope="duplicates"):
+    done_chs = [c for c in (proj.get("chapters") or []) if c.get("status") == "done"]
+    if scope == "all":
+        return [int(c["num"]) for c in done_chs]
+    counts = {}
+    for c in done_chs:
+        t = epub_io.bare_title(c.get("polished_title") or "")
+        if t:
+            k = _key(t)
+            counts[k] = counts.get(k, 0) + 1
+    out = []
+    for c in done_chs:
+        t = epub_io.bare_title(c.get("polished_title") or "")
+        if not t or counts.get(_key(t), 0) >= 2:
+            out.append(int(c["num"]))
+    return out
+
+
+def start_regen_titles(slug, scope="duplicates"):
+    global _REGEN_THREAD
+    if scope not in ("duplicates", "all"):
+        scope = "duplicates"
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before regenerating titles")
+        for chk in BUSY_CHECKS:
+            try:
+                why = chk()
+            except Exception:
+                why = ""
+            if why:
+                raise RuntimeError(why)
+        proj = load_project(slug)
+        todo = _target_regen_chapters(proj, scope)
+        if not todo:
+            raise RuntimeError("no matching polished chapters need title regeneration")
+        _REGEN_STOP.clear()
+        REGEN_TITLES_JOB.update({
+            "running": True,
+            "slug": slug,
+            "done": 0,
+            "total": len(todo),
+            "updated": 0,
+            "scope": scope,
+            "state": "running",
+            "message": "Regenerating titles: 0 / %d" % len(todo),
+            "error": "",
+        })
+        _REGEN_THREAD = threading.Thread(target=_regen_titles_worker, args=(slug, todo, scope), daemon=True)
+        _REGEN_THREAD.start()
+    return regen_titles_status(slug)
+
+
+def stop_regen_titles():
+    with _LOCK:
+        if REGEN_TITLES_JOB.get("running"):
+            _REGEN_STOP.set()
+            REGEN_TITLES_JOB["message"] = "Stopping title regeneration..."
+    return regen_titles_status()
+
+
+def _regen_titles_worker(slug, todo, scope):
+    prompts = load_prompts()
+    updated = 0
+    try:
+        proj = load_project(slug)
+        settings = dict(default_settings())
+        settings.update(proj.get("settings") or {})
+        book_title = proj.get("title", "")
+        gl = load_glossary(slug)
+        by_num = {int(c["num"]): c for c in (proj.get("chapters") or [])}
+        # Track rolling last 12 generated/kept titles in chapter order
+        recent = []
+        for idx, num in enumerate(todo, 1):
+            if _REGEN_STOP.is_set():
+                break
+            _regen_set(done=idx - 1, message="Regenerating titles: %d / %d (Chapter %d)" % (idx, len(todo), num))
+            p = pol_path(slug, num)
+            pol_text = read_text(p) if p.is_file() else ""
+            if not pol_text.strip():
+                continue
+            raw_title = (by_num.get(num) or {}).get("title") or ""
+            # Seed recent with earlier polished titles from project + newly generated ones
+            proj_cur = load_project(slug)
+            rec_list = _recent_polished_titles(proj_cur, num, 12)
+            for rt in recent[-12:]:
+                if rt not in rec_list:
+                    rec_list.append(rt)
+            rec_list = rec_list[-12:]
+            ptitle = polish_title(
+                settings, prompts, gl, raw_title, book_title, num,
+                polished_text=pol_text, recent_titles=rec_list, force_from_text=True,
+            )
+            if ptitle:
+                set_chapter(slug, num, polished_title=ptitle)
+                recent.append(ptitle)
+                updated += 1
+            _regen_set(done=idx, updated=updated)
+        st = "stopped" if _REGEN_STOP.is_set() else "done"
+        _regen_set(running=False, state=st, updated=updated,
+                   message=("Stopped (%d/%d titles updated)" if st == "stopped" else "Finished: %d title(s) regenerated") % ((updated, len(todo)) if st == "stopped" else (updated,)))
+        log_event("regen_titles %s (%s, scope=%s): %d/%d updated" % (st, slug, scope, updated, len(todo)))
+    except Exception as e:
+        log_event("regen_titles failed (%s): %s" % (slug, str(e)[:300]))
+        _regen_set(running=False, state="error", error=str(e)[:300], message="Title regeneration failed")

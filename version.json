@@ -1,30 +1,30 @@
 {
-  "version": "1.5.2",
-  "tag": "v1.5.2",
+  "version": "1.5.3",
+  "tag": "v1.5.3",
   "released": "2026-12-19",
   "notes": [
-    "Clean Glossary fixes + one-click Restore Backup: Clean Glossary and Scan Novel now build whole-book WordStats so real Western and mythological names written capitalized mid-sentence (Lucifer, Edward, Zeus, Stephen, Hercules, Cain, Klein, Douglas, Allen, Hamlet, etc.) are never dropped as common English; multi-word sibling/clan names sharing a prefix (Gobu Tian / Gobu Shan / Gobu Jian, Lin Ming / Lin Feng) are no longer merged as spelling twins; added a one-click Restore Backup button in the Glossary toolbar.",
-    "Glossary UI layout: all action buttons (Save Glossary, Clean Glossary, Apply to Chapters, Undo Last Apply, Restore Backup, Review Glossary, + Add Character, + Add Term) now sit in a top toolbar above the lists, and the Characters, Terms, and Review sections start collapsed by default with live counts.",
-    "Laugh, cry & stretched-sound TTS normalization in Listen: spoken text now normalizes unbroken/hyphenated laughs (Hahaha, Hehehe, Muhahaha, Kukuku), cries/sobs (Wuwuwu, Waaaaah, Boohoo, sob-sob), and stretched letters (Ahhhhhh, Noooooo, Heeeelp) so Kokoro reads them naturally instead of stuttering or spelling them out (runs after your custom pronunciation rows so yours always win; never alters written text)."
+    "Post-Polish Quality Check: run a fast Quality Check on polished chapters (whole-book code audit for errors, condensed/ratio outliers, CJK, LLM preambles, duplicate titles, and ununified glossary hits + 1-call model prose review) to see whether the book is Ready to Read, needs Targeted Fixes, or needs a Second Pass.",
+    "One-click Re-queue Flagged Chapters and Pass 2 over already-polished text: reset only flagged chapters to pending, jump to Glossary -> Apply to Chapters for instant name/term fixes, or prepare a second polishing pass over existing polished text (never modifying raw source chapters).",
+    "Titled Western name fix in Clean Glossary: human title/rank + capitalized proper name (e.g. 'General Brian', 'Captain Jack') is preserved when capitalized in the book with no lowercase occurrences, while pure monster/role labels remain blocked."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72879830,
-        "sha256": "5bd19c088272f2de4fce9ef32c4816afa69ff919659bde8e71be17a37e910112"
+        "size": 72834515,
+        "sha256": "36665d4bb54178bc7a02f3ea2368dee416dd89eb595c350705b18a394651a351"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32422239,
-        "sha256": "4c715a17f1f43735f5c31ccf3421f2e6ab717889adb772e375490f821ea0b331"
+        "size": 32378296,
+        "sha256": "e9a77cd41b85d291196187ceaf0ec31095ef59105c473103003899908aa72a29"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10811126,
-      "sha256": "98c0b188c3bc5812c471cc6b640f3459886620ca02af5d6951522cc49c06608c"
+      "size": 10811899,
+      "sha256": "5af46b5d686a61c0ecfb19a0a3e31751bf7c066cacfaf23000adb795b1db277e"
     }
   }
 }

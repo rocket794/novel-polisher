@@ -132,6 +132,7 @@ def api_project(slug):
                     "chapters": chs, "counts": counts, "job": P.job_status(slug),
                     "glossary_counts": {"characters": len(gl["characters"]), "terms": len(gl["terms"])},
                     "scan": P.scan_status(slug),
+                    "quality_check": P.quality_check_status(slug),
                     "exports": P.list_exports(slug)})
 
 
@@ -164,6 +165,52 @@ def api_scan_start(slug):
 def api_scan_stop(slug):
     _proj_or_404(slug)
     return jsonify({"ok": True, "scan": P.stop_scan()})
+
+
+@app.get("/api/projects/<slug>/quality-check")
+def api_qc_status(slug):
+    _proj_or_404(slug)
+    return jsonify(P.quality_check_status(slug))
+
+
+@app.post("/api/projects/<slug>/quality-check")
+def api_qc_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    try:
+        st = P.start_quality_check(slug)
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "quality_check": st})
+
+
+@app.post("/api/projects/<slug>/quality-check/stop")
+def api_qc_stop(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "quality_check": P.stop_quality_check()})
+
+
+@app.post("/api/projects/<slug>/quality-check/requeue-flagged")
+def api_qc_requeue_flagged(slug):
+    _proj_or_404(slug)
+    try:
+        res = P.requeue_flagged_chapters(slug)
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "result": res})
+
+
+@app.post("/api/projects/<slug>/quality-check/prepare-pass2")
+def api_qc_prepare_pass2(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    try:
+        res = P.prepare_pass2(slug, mode=d.get("mode") or None, input_source=d.get("input_source") or "polished")
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "result": res})
 
 
 @app.post("/api/projects/<slug>/start")

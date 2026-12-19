@@ -720,6 +720,12 @@ _GENERIC_ALIAS_WORDS = frozenset({
 
 _DIMINUTIVE_WORDS = frozenset({"ah", "a", "xiao", "lao", "er", "zi", "ge", "gege", "jie", "jiejie", "mei", "meimei", "di", "didi"})
 
+_HUMAN_TITLE_PREFIXES = frozenset({
+    "general", "captain", "lord", "lady", "duke", "count", "baron", "sir", "king", "queen",
+    "prince", "princess", "elder", "master", "miss", "mr", "mrs", "ms", "dr", "professor",
+    "uncle", "aunt", "brother", "sister",
+})
+
 # 1.5.1: standalone sound effects, onomatopoeia, and system chimes/UI words (never real characters)
 _SOUND_EFFECT_WORDS = frozenset({
     "ding", "dong", "bang", "boom", "beep", "boop", "ping", "pong", "crack", "crackle", "snap", "pop",
@@ -977,6 +983,18 @@ def auto_name_problem(name, stats=None):
     words_ = [t for t in toks if not t.isdigit()]
     if words_ and all(t.lower() in _SOUND_EFFECT_WORDS for t in words_):
         return "sound effect / system chime"
+    # 1.5.3: human title/rank + single capitalized proper name (e.g. "General Brian", "Captain Jack")
+    # stays valid when the name appears capitalized in the book (mid > 0 or start > 0) with low == 0,
+    # even if it is in COMMON_EN, while pure roles ("Battle Roar Captain", "Wolf King", "High Priestess") stay blocked.
+    if (len(words_) == 2 and words_[0].lower() in _HUMAN_TITLE_PREFIXES and words_[1][:1].isupper()
+            and words_[1].lower() not in _GENERIC_ALIAS_WORDS
+            and words_[1].lower() not in wordcheck.TITLE_WORDS
+            and words_[1].lower() not in _SOUND_EFFECT_WORDS
+            and words_[1].lower() not in _GROUP_FACTION_HEADS):
+        if stats is not None:
+            low, mid, start = stats.counts(words_[1])
+            if low == 0 and (mid > 0 or start > 0):
+                return ""
     if words_ and all(t.lower() in wordcheck.TITLE_WORDS or t.lower() in _GENERIC_ALIAS_WORDS or wordcheck.is_ordinary_word(t, stats) for t in words_):
         return "only titles / ordinary words"
     return ""
@@ -1331,7 +1349,7 @@ def delete_project(slug):
 def update_settings(slug, new):
     allowed = {"model": str, "mode": str, "name_style": str, "custom_instructions": str, "auto_glossary": bool,
                "polish_titles": bool, "polish_synopsis": bool, "chunk_words": int, "temperature": float, "num_ctx": int,
-               "timeout_sec": int, "ollama_url": str, "listen_original": bool}   # 1.4.0: Listen/audiobook read the original text
+               "timeout_sec": int, "ollama_url": str, "listen_original": bool, "polish_input": str}   # 1.5.3: source or polished (Pass 2)
     prompts = load_prompts()
     with _LOCK:
         proj = load_project(slug)
@@ -1346,6 +1364,8 @@ def update_settings(slug, new):
                     pass
         if s.get("mode") not in prompts.get("modes", {}):
             s["mode"] = next(iter(prompts.get("modes", {"full_mtl": 1})))
+        if s.get("polish_input") not in ("source", "polished"):
+            s["polish_input"] = "source"
         if s.get("name_style") not in prompts.get("name_styles", {}):
             s["name_style"] = next(iter(prompts.get("name_styles", {"keep_names": 1})))
         s["chunk_words"] = max(300, min(int(s.get("chunk_words", 1400)), 6000))
@@ -1781,7 +1801,10 @@ def stop_job():
 def _polish_chapter(slug, num, settings, prompts, book_title):
     proj = load_project(slug)
     ch = next(c for c in proj["chapters"] if int(c["num"]) == int(num))
-    src = read_text(src_path(slug, num))
+    raw_src = read_text(src_path(slug, num))
+    use_pol = settings.get("polish_input") == "polished" and pol_path(slug, num).is_file()
+    base_pol = read_text(pol_path(slug, num)) if use_pol else ""
+    src = base_pol if base_pol.strip() else raw_src
     gl = load_glossary(slug)
     raw_title = ch.get("title") or ""
     if settings.get("auto_glossary"):
@@ -2773,3 +2796,366 @@ def undo_glossary_apply(slug):
             pass
         log_event("undo_glossary_apply (%s): restored %d chapters, synopsis=%s" % (slug, restored_chapters, restored_synopsis))
         return {"restored_chapters": restored_chapters, "restored_synopsis": restored_synopsis, "can_undo": False}
+
+
+# ---------------------------------------------------------------- 1.5.3: Post-Polish Quality Check + Pass 2
+QC_JOB = {"running": False, "slug": None, "stage": "idle", "stage_label": "", "progress": "", "error": ""}
+_QC_STOP = threading.Event()
+_QC_THREAD = None
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_PREAMBLE_RE = re.compile(
+    r"^\s*(?:here\s+is\s+the\s+(?:polished|rewritten|revised|edited)|sure[,!]\s+here(?:'s|\s+is)|"
+    r"i\s+have\s+(?:polished|rewritten|revised|edited)|certainly[,!]\s+here|"
+    r"note\s*:|translator(?:'s)?\s+note\s*:|tl\s*note\s*:)",
+    re.I | re.M,
+)
+_CLUTTER_RE = re.compile(
+    r"(?:read\s+latest\s+chapters?\s+at|novelfull|boxnovel|lightnovelpub|webnovel\.com|freewebnovel|"
+    r"if\s+you\s+find\s+any\s+errors\s*\(\s*broken\s+links)",
+    re.I,
+)
+
+
+def _qc_busy():
+    with _LOCK:
+        return "a quality check is running" if QC_JOB.get("running") else ""
+
+
+BUSY_CHECKS.append(_qc_busy)
+
+
+def _qc_path(slug):
+    return pdir(slug) / "quality_check.json"
+
+
+def quality_check_result(slug):
+    d = read_json(_qc_path(slug), None)
+    return d if isinstance(d, dict) else None
+
+
+def quality_check_status(slug=None):
+    with _LOCK:
+        j = dict(QC_JOB)
+    if slug and j.get("running") and j.get("slug") != slug:
+        j["other_running"] = True
+        j["other_slug"] = j.get("slug")
+        j["running"] = False
+    if slug:
+        j["result"] = quality_check_result(slug)
+    return j
+
+
+def _qc_set(**kw):
+    with _LOCK:
+        QC_JOB.update(kw)
+
+
+def audit_polished_novel(slug):
+    """Step A (deterministic whole-book code audit): inspect every chapter for completion, condensed/ratio outliers,
+    leftover CJK, LLM preambles, site clutter, duplicate adjacent paragraphs, duplicate titles, and glossary hits."""
+    proj = load_project(slug)
+    chs = proj.get("chapters", []) or []
+    total = len(chs)
+    done_chs = []
+    pending_cnt = 0
+    error_chs = []
+    condensed_chs = []
+    low_ratio_chs = []
+    high_ratio_chs = []
+    cjk_chs = []
+    preamble_chs = []
+    clutter_chs = []
+    dup_para_chs = []
+    title_counts = {}
+    worst_ratio = None  # (ratio, num)
+
+    for ch in chs:
+        num = int(ch.get("num") or 0)
+        st = ch.get("status") or "pending"
+        if st == "error":
+            error_chs.append(num)
+            continue
+        if st != "done":
+            pending_cnt += 1
+            continue
+        done_chs.append(num)
+        if ch.get("condensed"):
+            condensed_chs.append(num)
+        p = pol_path(slug, num)
+        pol = read_text(p) if p.is_file() else ""
+        src = read_text(src_path(slug, num)) if src_path(slug, num).is_file() else ""
+        sw = max(1, words(src))
+        pw = words(pol)
+        if sw >= 40:
+            ratio = pw / float(sw)
+            if ratio < 0.60:
+                low_ratio_chs.append({"num": num, "ratio": round(ratio, 2)})
+            elif ratio > 1.45:
+                high_ratio_chs.append({"num": num, "ratio": round(ratio, 2)})
+            if worst_ratio is None or ratio < worst_ratio[0]:
+                worst_ratio = (ratio, num)
+        if _CJK_RE.search(pol):
+            cjk_chs.append(num)
+        if _PREAMBLE_RE.search(pol[:600]):
+            preamble_chs.append(num)
+        if _CLUTTER_RE.search(pol):
+            clutter_chs.append(num)
+        paras = [x.strip() for x in split_paragraphs(pol) if len(x.strip()) >= 40 and x.strip() != epub_io.SCENE_BREAK]
+        for a, b in zip(paras, paras[1:]):
+            if a == b:
+                dup_para_chs.append(num)
+                break
+        pt = epub_io.bare_title(ch.get("polished_title") or "")
+        if pt:
+            k = _key(pt)
+            rec = title_counts.setdefault(k, {"title": pt, "chapters": []})
+            rec["chapters"].append(num)
+
+    dup_titles = sorted(
+        [{"title": v["title"], "count": len(v["chapters"]), "chapters": v["chapters"][:10]}
+         for v in title_counts.values() if len(v["chapters"]) >= 2],
+        key=lambda x: (-x["count"], x["title"]),
+    )
+    dup_title_chapters = sum(x["count"] for x in dup_titles)
+
+    # Reuse preview_glossary_apply to count ununified glossary twins/terms in polished text
+    gl_prev = preview_glossary_apply(slug) if done_chs else {"total_hits": 0, "total_chapters": 0, "rules": []}
+
+    flagged = set(error_chs) | set(condensed_chs) | set(cjk_chs) | set(preamble_chs) | set(clutter_chs)
+    flagged |= {x["num"] for x in low_ratio_chs} | {x["num"] for x in high_ratio_chs}
+    flagged_list = sorted(flagged)
+
+    return {
+        "total_chapters": total,
+        "done_chapters": len(done_chs),
+        "pending_chapters": pending_cnt,
+        "error_chapters": error_chs,
+        "condensed_chapters": condensed_chs,
+        "low_ratio_chapters": low_ratio_chs,
+        "high_ratio_chapters": high_ratio_chs,
+        "cjk_chapters": cjk_chs,
+        "preamble_chapters": preamble_chs,
+        "clutter_chapters": clutter_chs,
+        "duplicate_para_chapters": dup_para_chs,
+        "duplicate_titles": dup_titles[:15],
+        "duplicate_title_chapters": dup_title_chapters,
+        "glossary_hits": int(gl_prev.get("total_hits") or 0),
+        "glossary_hit_chapters": int(gl_prev.get("total_chapters") or 0),
+        "flagged_chapters": flagged_list,
+        "done_nums": done_chs,
+        "worst_ratio_chapter": worst_ratio[1] if worst_ratio else None,
+    }
+
+
+def start_quality_check(slug):
+    global _QC_THREAD
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before running Quality Check")
+        for chk in BUSY_CHECKS:
+            try:
+                why = chk()
+            except Exception:
+                why = ""
+            if why:
+                raise RuntimeError(why)
+        proj = load_project(slug)
+        if not any(c.get("status") == "done" for c in (proj.get("chapters") or [])):
+            raise RuntimeError("no polished chapters yet; polish at least one chapter first")
+        _QC_STOP.clear()
+        QC_JOB.update({
+            "running": True,
+            "slug": slug,
+            "stage": "code_audit",
+            "stage_label": "Auditing polished chapters, ratios, titles, and glossary consistency...",
+            "progress": "Step 1/2: code audit",
+            "error": "",
+        })
+        _QC_THREAD = threading.Thread(target=_quality_check_worker, args=(slug,), daemon=True)
+        _QC_THREAD.start()
+    return quality_check_status(slug)
+
+
+def stop_quality_check():
+    with _LOCK:
+        if QC_JOB.get("running"):
+            _QC_STOP.set()
+            QC_JOB["stage_label"] = "Stopping quality check..."
+    return quality_check_status()
+
+
+def _quality_check_worker(slug):
+    prompts = load_prompts()
+    try:
+        proj = load_project(slug)
+        settings = dict(default_settings())
+        settings.update(proj.get("settings") or {})
+        book_title = proj.get("title", "")
+
+        _qc_set(stage="code_audit", stage_label="Auditing polished chapters, ratios, titles, and glossary...", progress="Step 1/2: code audit")
+        audit = audit_polished_novel(slug)
+        if _QC_STOP.is_set():
+            _qc_set(running=False, stage="stopped", stage_label="Quality check stopped", progress="")
+            return
+
+        # Step B: Bounded 1-call model prose check on 3-4 polished excerpts
+        _qc_set(stage="prose_check", stage_label="Reviewing polished prose quality with model...", progress="Step 2/2: prose review")
+        done_nums = audit.get("done_nums") or []
+        sample_nums = []
+        if done_nums:
+            n = len(done_nums)
+            for frac in (0.10, 0.50, 0.85):
+                idx = max(0, min(n - 1, int(round((n - 1) * frac))))
+                cn = done_nums[idx]
+                if cn not in sample_nums:
+                    sample_nums.append(cn)
+            worst = audit.get("worst_ratio_chapter")
+            if worst and worst not in sample_nums and (worst in audit.get("condensed_chapters", []) or any(x["num"] == worst for x in audit.get("low_ratio_chapters", []))):
+                sample_nums.append(worst)
+
+        excerpt_blocks = []
+        for cn in sample_nums[:4]:
+            txt = read_text(pol_path(slug, cn))
+            excerpt_blocks.append("--- Chapter %d ---\n%s" % (cn, _excerpt_words(txt, 620)))
+
+        audit_summary = (
+            "done=%d/%d, errors=%d, condensed=%d, low_ratio=%d, high_ratio=%d, cjk=%d, preambles=%d, "
+            "dup_titles=%d chapters, ununified_glossary_hits=%d across %d chapters"
+            % (audit["done_chapters"], audit["total_chapters"], len(audit["error_chapters"]),
+               len(audit["condensed_chapters"]), len(audit["low_ratio_chapters"]), len(audit["high_ratio_chapters"]),
+               len(audit["cjk_chapters"]), len(audit["preamble_chapters"]), audit["duplicate_title_chapters"],
+               audit["glossary_hits"], audit["glossary_hit_chapters"])
+        )
+
+        verdict = "ready"
+        score = 8
+        summary = "Polished prose looks clean and readable."
+        issues = []
+        rec_action = "none"
+        rec_mode = ""
+        rec_reason = ""
+
+        qsec = prompts.get("polish_quality_check", {})
+        if qsec and excerpt_blocks:
+            try:
+                raw_q, _r = ollama_chat(
+                    settings,
+                    qsec.get("system", ""),
+                    fill(qsec.get("user", ""), {
+                        "book_title": book_title,
+                        "audit_summary": audit_summary,
+                        "excerpts": "\n\n".join(excerpt_blocks),
+                    }),
+                    fmt="json",
+                    temperature=0.1,
+                )
+                pq = _parse_json_obj(raw_q) or {}
+                v = str(pq.get("verdict") or "").strip().lower()
+                if v in ("ready", "targeted_fix", "second_pass"):
+                    verdict = v
+                try:
+                    sc = int(pq.get("score"))
+                    if 1 <= sc <= 10:
+                        score = sc
+                except (TypeError, ValueError):
+                    pass
+                if str(pq.get("summary") or "").strip():
+                    summary = str(pq.get("summary")).strip()[:360]
+                issues = [str(x).strip()[:80] for x in (pq.get("issues") or []) if str(x).strip()][:6]
+                ra = str(pq.get("recommended_action") or "").strip().lower()
+                if ra in ("none", "apply_glossary", "repolish_flagged", "second_pass_from_source", "second_pass_over_polished"):
+                    rec_action = ra
+                rm = str(pq.get("recommended_mode") or "").strip().lower()
+                if rm in ("full_mtl", "light_polish", "tts_clean"):
+                    rec_mode = rm
+                rec_reason = str(pq.get("recommended_reason") or "").strip()[:260]
+            except Exception as e:
+                log_event("quality_check prose review (%s) warning: %s" % (slug, e))
+                summary = "Code audit completed (model prose review skipped: %s)." % str(e)[:120]
+
+        # Combine code audit with model verdict so flagged chapters / glossary hits are never hidden
+        flagged_n = len(audit["flagged_chapters"])
+        gl_hits = audit["glossary_hits"]
+        if verdict == "ready" and (flagged_n > 0 or gl_hits > 0):
+            verdict = "targeted_fix"
+            if flagged_n > 0 and rec_action == "none":
+                rec_action = "repolish_flagged"
+                rec_reason = rec_reason or ("Re-polish the %d flagged chapter(s) to fix errors, condensed passages, or artifacts." % flagged_n)
+            elif gl_hits > 0 and rec_action == "none":
+                rec_action = "apply_glossary"
+                rec_reason = rec_reason or ("Run Apply to Chapters in Glossary to fix %d name/term inconsistencies instantly." % gl_hits)
+
+        audit_out = {k: v for k, v in audit.items() if k != "done_nums"}
+        res = {
+            "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "verdict": verdict,
+            "score": score,
+            "summary": summary,
+            "issues": issues,
+            "recommended_action": rec_action,
+            "recommended_mode": rec_mode,
+            "recommended_mode_label": _scan_mode_label(prompts, rec_mode) if rec_mode else "",
+            "recommended_reason": rec_reason,
+            "sampled_chapters": sample_nums[:4],
+            "audit": audit_out,
+        }
+        write_json(_qc_path(slug), res)
+        log_event("quality_check finished (%s): verdict=%s, score=%s, flagged=%d, glossary_hits=%d"
+                  % (slug, verdict, score, flagged_n, gl_hits))
+        _qc_set(running=False, stage="done", stage_label="Quality check complete", progress="", error="")
+    except Exception as e:
+        log_event("quality_check failed (%s): %s" % (slug, str(e)[:300]))
+        _qc_set(running=False, stage="error", stage_label="Quality check failed", progress="", error=str(e)[:300])
+
+
+def requeue_flagged_chapters(slug):
+    """1.5.3: Reset ONLY flagged chapters (errors, condensed, ratio outliers, CJK, preambles, clutter) back to pending."""
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it first")
+        qc = quality_check_result(slug)
+        flagged = list((qc or {}).get("audit", {}).get("flagged_chapters") or [])
+        if not flagged:
+            flagged = audit_polished_novel(slug).get("flagged_chapters") or []
+        flagged_set = {int(n) for n in flagged}
+        if not flagged_set:
+            return {"requeued": 0, "chapters": []}
+        proj = load_project(slug)
+        requeued = []
+        for c in proj.get("chapters", []) or []:
+            num = int(c.get("num") or 0)
+            if num in flagged_set:
+                c["status"] = "pending"
+                c.pop("error", None)
+                c.pop("condensed", None)
+                requeued.append(num)
+        save_project(slug, proj)
+        log_event("requeue_flagged (%s): reset %d chapter(s) to pending" % (slug, len(requeued)))
+        return {"requeued": len(requeued), "chapters": requeued}
+
+
+def prepare_pass2(slug, mode=None, input_source="polished"):
+    """1.5.3: Prepare a second polishing pass over already-polished text (or from source):
+    updates mode and polish_input, resets done/error chapters to pending WITHOUT deleting existing polished text."""
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it first")
+        if input_source not in ("polished", "source"):
+            input_source = "polished"
+        upd = {"polish_input": input_source}
+        if mode:
+            upd["mode"] = mode
+        settings = update_settings(slug, upd)
+        proj = load_project(slug)
+        reset_cnt = 0
+        for c in proj.get("chapters", []) or []:
+            if c.get("status") in ("done", "error"):
+                c["status"] = "pending"
+                c.pop("error", None)
+                c.pop("condensed", None)
+                reset_cnt += 1
+        save_project(slug, proj)
+        log_event("prepare_pass2 (%s): mode=%s, input=%s, reset=%d chapters"
+                  % (slug, settings.get("mode"), input_source, reset_cnt))
+        return {"reset_chapters": reset_cnt, "mode": settings.get("mode"), "polish_input": input_source, "settings": settings}

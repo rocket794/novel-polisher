@@ -225,12 +225,14 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <label title="Sampling temperature for the rewrite (0 - 1.5). Left at the default, the selected mode's own temperature is used.">Temperature <input id="temperature" type="number" min="0" max="1.5" step="0.05" class="num"></label>
   <input id="custom" placeholder="Custom instructions (optional)">
   <button id="btnScan" class="primary" title="Scan the whole novel first: checks prose quality to recommend a preset and builds a clean character glossary with spelling twins (never overwrites your edits)">Scan Novel</button>
+  <button id="btnQC" type="button" title="Run a post-polish Quality Check on polished chapters (code audit + model prose review) to see if the novel is ready to read/listen, needs targeted fixes, or needs a second pass">Quality Check</button>
   <button id="btnStart" class="green">Start / Resume</button>
   <button id="btnStop" class="danger">Stop</button>
   <div class="progress"><div class="track"><div class="fill" id="fill"></div></div><div id="status">Load or upload an EPUB to begin.</div></div>
 </div>
 <div id="banner"></div>
 <div id="scanCard" class="scan-card"></div>
+<div id="qcCard" class="scan-card"></div>
 <div id="lanPanel" class="card" style="display:none;margin:10px 14px">
   <h3 style="margin-top:0">Logs on the home network <button id="lanClose" style="float:right">Close</button></h3>
   <p class="muted">Sends this PC's Novel Polisher logs, settings (passwords and keys removed), version info, glossary, review results and chapter status straight to another PC in your home. No book text is sent, and nothing goes over the internet.</p>
@@ -470,7 +472,7 @@ function refresh(full) {
       var n = p.chapters.length;
       $("from").value = 1; $("to").value = n; $("exFrom").value = 1; $("exTo").value = n;
     }
-    renderList(); renderJob(p.job); renderScan(p.scan); renderExports(p.exports || []);
+    renderList(); renderJob(p.job); renderScan(p.scan); renderQC(p.quality_check); renderExports(p.exports || []);
   }).catch(function (e) { banner(e.message); });
 }
 /* 1.3.10: "Failed" tab of the chapter list: only chapters with status error, with the error text and retry buttons */
@@ -560,8 +562,13 @@ function renderJob(j) {
   if (j && j.last_error) parts.push("last error: " + j.last_error);
   $("status").textContent = parts.join(" \u00b7 ");
   var scanRunning = !!(p && p.scan && p.scan.running);
-  $("btnStart").disabled = !!running || scanRunning || !p; $("btnStop").disabled = !running; $("btnRepolish").disabled = !!running || scanRunning || !S.sel;
-  if ($("btnScan")) $("btnScan").disabled = !!running || scanRunning || !p;
+  var qcRunning = !!(p && p.quality_check && p.quality_check.running);
+  var busy = !!running || scanRunning || qcRunning;
+  if (p && p.settings && p.settings.polish_input === "polished") parts.push("Pass 2 mode (input: polished text)");
+  $("status").textContent = parts.join(" · ");
+  $("btnStart").disabled = busy || !p; $("btnStop").disabled = !running; $("btnRepolish").disabled = busy || !S.sel;
+  if ($("btnScan")) $("btnScan").disabled = busy || !p;
+  if ($("btnQC")) $("btnQC").disabled = busy || !p || !done;
   if (running && !S.poll) S.poll = setInterval(function () { refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); }); }, 3000);
   if (!running && S.poll) { clearInterval(S.poll); S.poll = null; if (S.sel && !S.dirty) showChapter(S.sel, true); }
 }
@@ -1000,6 +1007,140 @@ $("btnScan").onclick = function () {
   banner("");
   api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/scan", { settings: settingsFromUI() })
     .then(function (j) { if (S.proj) S.proj.scan = j.scan; renderScan(j.scan); renderJob(S.proj && S.proj.job); })
+    .catch(function (e) { banner(e.message); });
+};
+var QC_UI = { poll: null, hiddenFor: {} };
+function renderQC(st) {
+  var box = $("qcCard");
+  if (!box) return;
+  if (!S.proj || !st) { box.className = "scan-card"; box.innerHTML = ""; return; }
+  var running = !!st.running;
+  var res = st.result || null;
+  if (running && !QC_UI.poll) {
+    QC_UI.poll = setInterval(function () {
+      if (!S.slug) return;
+      api("GET", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check").then(function (s2) {
+        if (S.proj) S.proj.quality_check = s2;
+        renderQC(s2);
+        if (!s2.running) {
+          clearInterval(QC_UI.poll); QC_UI.poll = null;
+          refresh(false);
+        }
+      }).catch(function () {});
+    }, 2000);
+  } else if (!running && QC_UI.poll) {
+    clearInterval(QC_UI.poll); QC_UI.poll = null;
+  }
+  if (!running && !res && !st.error) { box.className = "scan-card"; box.innerHTML = ""; return; }
+  if (!running && QC_UI.hiddenFor[S.slug] && !st.error) { box.className = "scan-card"; box.innerHTML = ""; return; }
+  box.className = "scan-card on";
+  if (running) {
+    box.innerHTML = "<div class='scan-row'><strong>Running Quality Check…</strong> <span class='scan-badge'>" + esc(st.progress || st.stage || "working") + "</span>" +
+      "<span class='muted'>" + esc(st.stage_label || "") + "</span>" +
+      "<span style='flex:1'></span><button id='qcStopBtn' class='danger'>Stop</button></div>";
+    var sb = $("qcStopBtn");
+    if (sb) sb.onclick = function () { api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check/stop", {}).then(function (j) { renderQC(j.quality_check); }); };
+    return;
+  }
+  if (st.error) {
+    box.innerHTML = "<div class='scan-row'><strong>Quality Check failed:</strong> <span class='muted'>" + esc(st.error) + "</span><span style='flex:1'></span><button id='qcHideBtn'>Hide</button></div>";
+    var hb0 = $("qcHideBtn");
+    if (hb0) hb0.onclick = function () { QC_UI.hiddenFor[S.slug] = true; renderQC(st); };
+    return;
+  }
+  var a = res.audit || {};
+  var v = res.verdict || "ready";
+  var vLabel = v === "ready" ? "Ready to Read" : (v === "second_pass" ? "Second Pass Recommended" : "Targeted Fixes Suggested");
+  var vCls = v === "ready" ? "scan-badge" : "scan-badge warn";
+  var issues = (res.issues || []).map(function (x) { return "<span class='scan-chip'>" + esc(x) + "</span>"; }).join(" ");
+  var flagged = (a.flagged_chapters || []);
+  var outliers = (a.low_ratio_chapters || []).length + (a.high_ratio_chapters || []).length;
+  var artifacts = (a.cjk_chapters || []).length + (a.preamble_chapters || []).length + (a.clutter_chapters || []).length;
+  var dupTitles = a.duplicate_title_chapters || 0;
+  var glHits = a.glossary_hits || 0;
+  var statsLine =
+    "Done: " + (a.done_chapters || 0) + "/" + (a.total_chapters || 0) +
+    " · Errors: " + (a.error_chapters || []).length +
+    " · Condensed: " + (a.condensed_chapters || []).length +
+    " · Ratio outliers: " + outliers +
+    " · CJK/Artifacts: " + artifacts +
+    (dupTitles ? (" · Duplicate titles: " + dupTitles + " ch") : "") +
+    (glHits ? (" · Glossary hits: " + glHits + " in " + (a.glossary_hit_chapters || 0) + " ch") : "");
+  var btns = [];
+  if (flagged.length) btns.push("<button id='qcRequeueBtn' class='primary'>Re-queue " + flagged.length + " Flagged Chapter" + (flagged.length === 1 ? "" : "s") + "</button>");
+  if (glHits > 0) btns.push("<button id='qcGlossaryBtn' class='green'>Open Glossary → Apply to Chapters (" + glHits + " hits)</button>");
+  if (res.recommended_mode) btns.push("<button id='qcApplyModeBtn'>Apply Preset: " + esc(res.recommended_mode_label || res.recommended_mode) + "</button>");
+  if (v === "second_pass" || res.recommended_action === "second_pass_over_polished") {
+    btns.push("<button id='qcPass2PolBtn' class='green'>Prepare Pass 2 (Over Polished)</button>");
+  }
+  if (res.recommended_action === "second_pass_from_source") {
+    btns.push("<button id='qcPass2SrcBtn'>Prepare Pass 2 (From Source)</button>");
+  }
+  box.innerHTML =
+    "<div class='scan-row'>" +
+      "<strong>Post-Polish Quality Check</strong>" +
+      "<span class='" + vCls + "'>" + esc(vLabel) + (res.score ? (" · " + res.score + "/10") : "") + "</span>" +
+      issues +
+      "<span style='flex:1'></span>" +
+      "<span class='muted' style='font-size:12px'>Checked " + esc(res.checked_at || "") + "</span>" +
+      "<button id='qcHideBtn'>Hide</button>" +
+    "</div>" +
+    "<div style='margin-top:6px'>" + esc(res.summary || "") +
+      (res.recommended_reason ? (" <span class='muted'>" + esc(res.recommended_reason) + "</span>") : "") +
+    "</div>" +
+    "<div class='muted' style='margin-top:4px;font-size:12px'>" + esc(statsLine) + "</div>" +
+    (btns.length ? ("<div class='scan-row'>" + btns.join(" ") + "</div>") : "");
+
+  var hb = $("qcHideBtn");
+  if (hb) hb.onclick = function () { QC_UI.hiddenFor[S.slug] = true; renderQC(st); };
+  var rq = $("qcRequeueBtn");
+  if (rq) rq.onclick = function () {
+    api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check/requeue-flagged", {})
+      .then(function (j) {
+        var r = j.result || {};
+        banner("Re-queued " + (r.requeued || 0) + " flagged chapter(s) to pending. Click Start / Resume to polish just those chapters.", "info");
+        refresh(false);
+      }).catch(function (e) { banner(e.message); });
+  };
+  var gb = $("qcGlossaryBtn");
+  if (gb) gb.onclick = function () { openTabByName("glossary-page"); };
+  var am = $("qcApplyModeBtn");
+  if (am) am.onclick = function () {
+    $("mode").value = res.recommended_mode;
+    saveSettings().then(function () { banner("Applied preset: " + (res.recommended_mode_label || res.recommended_mode) + ".", "info"); }).catch(function (e) { banner(e.message); });
+  };
+  var p2p = $("qcPass2PolBtn");
+  if (p2p) p2p.onclick = function () {
+    var m = res.recommended_mode || "light_polish";
+    if (!confirm("Prepare Pass 2 over your existing polished chapters using preset '" + m + "'?\n\nRaw source chapters are never modified, and your current polished text is kept as Pass 2 input.")) return;
+    api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check/prepare-pass2", { mode: m, input_source: "polished" })
+      .then(function (j) {
+        var r = j.result || {};
+        $("mode").value = r.mode || m;
+        banner("Pass 2 ready (" + (r.reset_chapters || 0) + " chapters queued with input = polished text, mode = " + (r.mode || m) + "). Click Start / Resume to begin.", "info");
+        refresh(false);
+      }).catch(function (e) { banner(e.message); });
+  };
+  var p2s = $("qcPass2SrcBtn");
+  if (p2s) p2s.onclick = function () {
+    var m = res.recommended_mode || "full_mtl";
+    if (!confirm("Reset chapters to re-polish from raw source using preset '" + m + "'?")) return;
+    api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check/prepare-pass2", { mode: m, input_source: "source" })
+      .then(function (j) {
+        var r = j.result || {};
+        $("mode").value = r.mode || m;
+        banner("Queued " + (r.reset_chapters || 0) + " chapters to re-polish from raw source (mode = " + (r.mode || m) + "). Click Start / Resume to begin.", "info");
+        refresh(false);
+      }).catch(function (e) { banner(e.message); });
+  };
+}
+$("btnQC").onclick = function () {
+  if (!S.slug) return;
+  if (!$("model").value) { banner("Choose an Ollama model first."); return; }
+  delete QC_UI.hiddenFor[S.slug];
+  banner("");
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/quality-check", { settings: settingsFromUI() })
+    .then(function (j) { if (S.proj) S.proj.quality_check = j.quality_check; renderQC(j.quality_check); renderJob(S.proj && S.proj.job); })
     .catch(function (e) { banner(e.message); });
 };
 loadPresets().then(loadModels).then(function () { return loadProjects(); }).catch(function (e) { banner(e.message); });

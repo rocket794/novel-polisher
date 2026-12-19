@@ -744,10 +744,12 @@ _PHONETIC_FIRST_GROUPS = (
     frozenset("ckq"),
     frozenset("lr"),
     frozenset("fv"),
+    frozenset("wv"),
     frozenset("jg"),
     frozenset("sz"),
     frozenset("pb"),
     frozenset("td"),
+    frozenset("yi"),
 )
 
 
@@ -814,6 +816,10 @@ def _same_phonetic_first(a, b):
         return False
     if a[0] == b[0]:
         return True
+    if (a.startswith("ph") and b.startswith("f")) or (b.startswith("ph") and a.startswith("f")):
+        return True
+    if (a.startswith("ch") and b.startswith("q")) or (b.startswith("ch") and a.startswith("q")):
+        return True
     return any(a[0] in grp and b[0] in grp for grp in _PHONETIC_FIRST_GROUPS)
 
 
@@ -856,16 +862,24 @@ def is_spelling_twin(a, b):
     ca_toks = _core_name_tokens(a)
     cb_toks = _core_name_tokens(b)
     if ca_toks and cb_toks:
-        # Multi-word names sharing a proper token where the remaining tokens share a prefix/twin (Gobu Tian / Goblin Tian)
+        # 1.5.2: Multi-word names sharing a clan/family token (e.g. Gobu Tian vs Gobu Shan / Gobu Jian,
+        # Lin Ming vs Lin Feng). Return directly from this branch so we NEVER fall through to concatenating
+        # "gobutian" vs "gobujian" (which falsely matched edit distance 1).
         if len(ca_toks) >= 2 and len(cb_toks) >= 2 and (set(ca_toks) & set(cb_toks)):
             ra = "".join(t for t in ca_toks if t not in cb_toks)
             rb = "".join(t for t in cb_toks if t not in ca_toks)
+            if not ra and not rb:
+                return True
             if not ra or not rb:
+                return False
+            # Genuine transliteration prefix twin (e.g. Gobu Tian / Goblin Tian -> ra='gobu', rb='goblin')
+            if len(ra) >= 3 and len(rb) >= 3 and ra[:3] == rb[:3]:
                 return True
-            if ra[:3] == rb[:3] and len(ra[:3]) >= 3:
-                return True
-            if is_spelling_twin(ra, rb):
-                return True
+            # Short differing tokens (<=4 letters) with different phonetic first letters are different people
+            # (e.g. Gobu Tian vs Gobu Shan vs Gobu Jian, Lin Ming vs Lin Feng)
+            if min(len(ra), len(rb)) <= 4 and not _same_phonetic_first(ra, rb):
+                return False
+            return is_spelling_twin(ra, rb)
         a_str = "".join(ca_toks)
         b_str = "".join(cb_toks)
     else:
@@ -968,14 +982,14 @@ def auto_name_problem(name, stats=None):
     return ""
 
 
-def merge_glossary(gl, found, chapter_num, text=None):
+def merge_glossary(gl, found, chapter_num, text=None, stats=None):
     """Merge auto-extracted entries without overwriting user-edited ones. Returns the number of new entries
     plus the number of gender changes / suggestions stored (so a caller saves when it is above 0).
     text = the chapter text: new automatic character names are checked against it by auto_name_problem (1.3.6);
+    stats = optional pre-built book-level wordcheck.WordStats (1.5.2);
     rejected names are not added (entries already in the glossary, and the user's own entries, are never touched)."""
     added = 0
-    stats = None
-    if text:
+    if stats is None and text:
         cand = []
         for c in (found or {}).get("characters", []) or []:
             if isinstance(c, dict):
@@ -2254,7 +2268,7 @@ def _scan_worker(slug):
                     first_map = {_key(x["name"]): x["first_ch"] for grp in batch for x in grp}
                     with _LOCK:
                         gl2 = load_glossary(slug)
-                        if merge_glossary(gl2, found, 1, None):
+                        if merge_glossary(gl2, found, 1, None, stats=data.get("stats")):
                             for ce in gl2.get("characters", []):
                                 if ce.get("auto") and ce.get("first_ch") == 1:
                                     fc = first_map.get(_key(ce.get("name")))
@@ -2351,10 +2365,44 @@ def _canonical_rank(c):
     return (1 - has_title, seen, has_gender + has_notes, -first_ch, -len(name))
 
 
+def book_word_stats(slug, gl=None):
+    """1.5.2: Build book-level wordcheck.WordStats over all source chapters for every word in the glossary
+    so real Western/mythological names written capitalized mid-sentence (Lucifer, Edward, Zeus, Stephen, Hercules,
+    Cain, Klein, Douglas, Allen, Hamlet...) are proven proper names and never dropped as common English."""
+    proj = load_project(slug)
+    cand = set()
+    if isinstance(gl, dict):
+        for c in gl.get("characters", []) or []:
+            if not isinstance(c, dict):
+                continue
+            for field in (c.get("name"), c.get("target")):
+                for w in re.findall(r"[A-Za-z]+", str(field or "")):
+                    cand.add(w)
+            for a in (c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []:
+                for w in re.findall(r"[A-Za-z]+", str(a or "")):
+                    cand.add(w)
+    if not cand:
+        return None
+    stats = wordcheck.WordStats(list(cand))
+    for ch in proj.get("chapters", []) or []:
+        p = src_path(slug, int(ch.get("num") or 0))
+        if p.is_file():
+            stats.add(read_text(p))
+    return stats
+
+
+def restore_latest_glossary_backup(slug):
+    """1.5.2: Restore the newest backup from glossary_backups/ in one click."""
+    baks = list_glossary_backups(slug)
+    if not baks:
+        raise FileNotFoundError("no glossary backups found")
+    return restore_glossary_backup(slug, baks[0]["name"])
+
+
 def clean_glossary(slug):
-    """1.5.1: Clean existing glossary entries without touching user-edited rows:
-      1. Remove non-edited character entries that fail auto_name_problem (groups/tribes, sound effects, titles).
-      2. Strip non-edited character aliases failing alias_problem or can_verify_alias.
+    """1.5.2: Clean existing glossary entries without touching user-edited rows, using whole-book WordStats:
+      1. Remove non-edited character entries that fail auto_name_problem(name, stats) (groups/tribes, sound effects, titles).
+      2. Strip non-edited character aliases failing alias_problem(a, stats) or can_verify_alias.
       3. Merge already-split non-edited spelling-twin character rows into one canonical character.
       4. Prune self-mapping no-op terms.
     Always saves a glossary backup first if changes are made."""
@@ -2364,6 +2412,7 @@ def clean_glossary(slug):
             raw_gl = empty_glossary()
         raw_terms = [t for t in (raw_gl.get("terms") or []) if isinstance(t, dict)]
         gl = load_glossary(slug)
+        stats = book_word_stats(slug, gl)
         removed_terms = sum(1 for t in raw_terms if is_noop_term(t.get("source"), t.get("target")))
 
         removed_characters = 0
@@ -2382,7 +2431,7 @@ def clean_glossary(slug):
             if _is_user_edited(c):
                 kept.append(c)
                 continue
-            why = auto_name_problem(name)
+            why = auto_name_problem(name, stats)
             if why:
                 removed_characters += 1
                 details.append("Removed character '%s' (%s)" % (name, why))
@@ -2395,7 +2444,7 @@ def clean_glossary(slug):
             if als:
                 good_als = []
                 for a in als:
-                    if alias_problem(a) or title_conflict(a, c) or not can_verify_alias(a, c):
+                    if alias_problem(a, stats) or title_conflict(a, c) or not can_verify_alias(a, c):
                         removed_aliases += 1
                         details.append("Removed alias '%s' from '%s'" % (a, name))
                     else:
@@ -2421,10 +2470,10 @@ def clean_glossary(slug):
                     src_name = str(src_c.get("name") or "").strip()
                     canon_name = str(canon.get("name") or "").strip()
                     cand_als = list(canon.get("aliases") or [])
-                    if src_name and not alias_problem(src_name) and not title_conflict(src_name, canon):
+                    if src_name and not alias_problem(src_name, stats) and not title_conflict(src_name, canon):
                         cand_als.append(src_name)
                     for a in (src_c.get("aliases") or []):
-                        if not alias_problem(a) and not title_conflict(a, canon) and can_verify_alias(a, canon):
+                        if not alias_problem(a, stats) and not title_conflict(a, canon) and can_verify_alias(a, canon):
                             cand_als.append(a)
                     canon["aliases"] = alias_list(cand_als, canon_name)
                     canon["seen"] = int(canon.get("seen") or 1) + int(src_c.get("seen") or 1)
@@ -2470,22 +2519,22 @@ def can_undo_glossary_apply(slug):
     return _undo_apply_path(slug).is_file()
 
 
-def _is_safe_replace_alias(alias):
-    """1.5.1: True when an alias is safe for deterministic whole-book replacement (never a generic single word/title)."""
+def _is_safe_replace_alias(alias, stats=None):
+    """1.5.2: True when an alias is safe for deterministic whole-book replacement (never a generic single word/title)."""
     s = str(alias or "").strip()
     if not s or len(s) < 2:
         return False
-    if alias_problem(s):
+    if alias_problem(s, stats):
         return False
     toks = [t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", s))]
     if len(toks) == 1:
         w = toks[0]
-        if w in _GENERIC_ALIAS_WORDS or w in wordcheck.TITLE_WORDS or w in _SOUND_EFFECT_WORDS or wordcheck.is_ordinary_word(w):
+        if w in _GENERIC_ALIAS_WORDS or w in wordcheck.TITLE_WORDS or w in _SOUND_EFFECT_WORDS or wordcheck.is_ordinary_word(w, stats):
             return False
     return True
 
 
-def build_glossary_replace_rules(gl):
+def build_glossary_replace_rules(gl, stats=None):
     """1.5.1: Build deterministic longest-first whole-word replacement rules from glossary terms and safe character
     aliases/targets. Excludes unsafe single generic words (Boss, King, Elder, Goblin, System, etc.)."""
     by_src = {}  # lower_src -> {"source": ..., "target": ..., "kind": ...}
@@ -2508,12 +2557,12 @@ def build_glossary_replace_rules(gl):
         if not name:
             continue
         canon = str(c.get("target") or "").strip() or name
-        if _key(name) != _key(canon) and _is_safe_replace_alias(name):
+        if _key(name) != _key(canon) and _is_safe_replace_alias(name, stats):
             by_src.setdefault(_key(name), {"source": name, "target": canon, "kind": "character"})
         for a in alias_list(c.get("aliases") or [], name):
             if _key(a) == _key(canon):
                 continue
-            if not _is_safe_replace_alias(a):
+            if not _is_safe_replace_alias(a, stats):
                 continue
             by_src.setdefault(_key(a), {"source": a, "target": canon, "kind": "alias"})
 
@@ -2539,7 +2588,7 @@ def preview_glossary_apply(slug):
     """1.5.1: Dry-run scan of all polished chapters, polished titles, and polished synopsis (never touches raw sources)."""
     proj = load_project(slug)
     gl = load_glossary(slug)
-    rules = build_glossary_replace_rules(gl)
+    rules = build_glossary_replace_rules(gl, stats=book_word_stats(slug, gl))
     if not rules:
         return {"rules": [], "total_hits": 0, "total_chapters": 0, "can_undo": can_undo_glossary_apply(slug)}
 

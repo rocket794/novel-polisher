@@ -437,14 +437,103 @@ _LEVEL_RX = re.compile(r"(?<![^\W\d_])(?:lv|lvl)\.?\s*(?=\d)", re.IGNORECASE)
 _SAYABLE_RX = re.compile(r"(?<![^\W\d_])(?<!\d)(?<!\d\s)(%s)(?![^\W\d_])" % "|".join(sorted(SAYABLE, key=lambda w: -len(w))), re.IGNORECASE)
 
 
+# 1.5.2: Laugh, cry, sob, and stretched-letter TTS normalization (spoken text only, runs after apply_pron so user
+# pronunciation rows always win, and never alters written chapter text).
+_WB_L = r"(?<![^\W\d_])"
+_WB_R = r"(?![^\W\d_])"
+_LAUGH_MWA_RX = re.compile(_WB_L + r"(?:mu|mwa+)[-]?(?:ha+)(?:[-]?ha+)+" + _WB_R, re.IGNORECASE)
+_LAUGH_BWA_RX = re.compile(_WB_L + r"bwa+[-]?(?:ha+)(?:[-]?ha+)+" + _WB_R, re.IGNORECASE)
+_LAUGH_GA_RX = re.compile(_WB_L + r"ga+[-]?(?:ha+)(?:[-]?ha+)+" + _WB_R, re.IGNORECASE)
+_LAUGH_HA_RX = re.compile(_WB_L + r"ha+(?:[-]?ha+)+" + _WB_R, re.IGNORECASE)
+_LAUGH_HE_RX = re.compile(_WB_L + r"hee?(?:[-]?hee?)+" + _WB_R, re.IGNORECASE)
+_LAUGH_HO_RX = re.compile(_WB_L + r"ho+(?:[-]?ho+)+" + _WB_R, re.IGNORECASE)
+_LAUGH_HI_RX = re.compile(_WB_L + r"hi+(?:[-]?hi+)+" + _WB_R, re.IGNORECASE)
+_LAUGH_ANIME_RX = re.compile(_WB_L + r"(?:ku(?:[-]?ku)+|ke(?:[-]?ke)+|fu(?:[-]?fu)+|kh(?:[-]?kh)+)" + _WB_R, re.IGNORECASE)
+
+_CRY_WU_RX = re.compile(_WB_L + r"wu+(?:[-\s]?wu+)+" + _WB_R, re.IGNORECASE)
+_CRY_WAH_RX = re.compile(_WB_L + r"(?:(?:u|b)?wa{2,}h+|(?:u|b)?wa+h{2,})" + _WB_R, re.IGNORECASE)
+_CRY_BOOHOO_RX = re.compile(_WB_L + r"boo+[-\s]?hoo+" + _WB_R, re.IGNORECASE)
+_CRY_SOB_RX = re.compile(_WB_L + r"sob(?:[-\s]+sob)+" + _WB_R, re.IGNORECASE)
+_CRY_SNIFF_RX = re.compile(_WB_L + r"sniff(?:[-\s]+sniff)+" + _WB_R, re.IGNORECASE)
+_CRY_HIC_RX = re.compile(_WB_L + r"hic(?:[-\s]+hic)+" + _WB_R, re.IGNORECASE)
+
+_STRETCH_AH_RX = re.compile(_WB_L + r"(?:a{2,}h{2,}|a{3,}h*|ah{3,})" + _WB_R, re.IGNORECASE)
+_STRETCH_OH_RX = re.compile(_WB_L + r"(?:o{2,}h{2,}|o{3,}h+|oh{3,})" + _WB_R, re.IGNORECASE)
+_STRETCH_UH_RX = re.compile(_WB_L + r"(?:u{2,}h{2,}|u{3,}h+|uh{3,})" + _WB_R, re.IGNORECASE)
+_STRETCH_EH_RX = re.compile(_WB_L + r"(?:e{2,}h{2,}|e{3,}h+|eh{3,})" + _WB_R, re.IGNORECASE)
+_STRETCH_COMMON_RX = re.compile(_WB_L + r"(no{3,}|sto{3,}p|he{3,}lp|ple{3,}ase|wh+y{3,})" + _WB_R, re.IGNORECASE)
+_STRETCH_WORD_RX = re.compile(_WB_L + r"[A-Za-z]*([A-Za-z])\1{2,}[A-Za-z]*" + _WB_R)
+
+
+def _cap_like(src, rep):
+    return (rep[:1].upper() + rep[1:]) if (src and src[:1].isupper()) else rep
+
+
+def _repeat_laugh(src, unit, syl_rx):
+    n = len(re.findall(syl_rx, src, re.IGNORECASE))
+    rep = ", ".join([unit] * (2 if n <= 2 else 3))
+    return _cap_like(src, rep)
+
+
+def _collapse_stretched_word(m):
+    w = m.group(0)
+    if w == "III":
+        return w
+    def _rep_run(rm):
+        ch = rm.group(1)
+        return (ch * 2) if ch.lower() in ("e", "o") else ch
+    return re.sub(r"([A-Za-z])\1{2,}", _rep_run, w)
+
+
 def apply_sayable(text):
+    if not text:
+        return text
     text = _LEVEL_RX.sub(lambda m: "Level " if m.group(0)[:1].isupper() else "level ", text)
 
     def one(m):
         w = m.group(1)
         r = SAYABLE.get(w.lower(), w)
-        return r[:1].upper() + r[1:] if w[:1].isupper() else r
-    return _SAYABLE_RX.sub(one, text)
+        return _cap_like(w, r)
+    text = _SAYABLE_RX.sub(one, text)
+
+    # Laughs (evil/prefixed first, then plain unbroken/hyphenated laughs)
+    text = _LAUGH_MWA_RX.sub(lambda m: _cap_like(m.group(0), "mwa ha ha"), text)
+    text = _LAUGH_BWA_RX.sub(lambda m: _cap_like(m.group(0), "bwa ha ha"), text)
+    text = _LAUGH_GA_RX.sub(lambda m: _cap_like(m.group(0), "ga ha ha"), text)
+    text = _LAUGH_HA_RX.sub(lambda m: _repeat_laugh(m.group(0), "ha", r"ha+"), text)
+    text = _LAUGH_HE_RX.sub(lambda m: _repeat_laugh(m.group(0), "heh", r"hee?"), text)
+    text = _LAUGH_HO_RX.sub(lambda m: _repeat_laugh(m.group(0), "ho", r"ho+"), text)
+    text = _LAUGH_HI_RX.sub(lambda m: _repeat_laugh(m.group(0), "hee", r"hi+"), text)
+    text = _LAUGH_ANIME_RX.sub(lambda m: _repeat_laugh(m.group(0), "heh", r"ku|ke|fu|kh"), text)
+
+    # Crying, sobbing & wailing
+    text = _CRY_WU_RX.sub(lambda m: _cap_like(m.group(0), "boo hoo"), text)
+    text = _CRY_WAH_RX.sub(lambda m: _cap_like(m.group(0), "wah"), text)
+    text = _CRY_BOOHOO_RX.sub(lambda m: _cap_like(m.group(0), "boo hoo"), text)
+    text = _CRY_SOB_RX.sub(lambda m: _cap_like(m.group(0), "sob, sob"), text)
+    text = _CRY_SNIFF_RX.sub(lambda m: _cap_like(m.group(0), "sniff, sniff"), text)
+    text = _CRY_HIC_RX.sub(lambda m: _cap_like(m.group(0), "hic, hic"), text)
+
+    # Stretched interjections & stretched letters
+    text = _STRETCH_AH_RX.sub(lambda m: _cap_like(m.group(0), "ah"), text)
+    text = _STRETCH_OH_RX.sub(lambda m: _cap_like(m.group(0), "oh"), text)
+    text = _STRETCH_UH_RX.sub(lambda m: _cap_like(m.group(0), "uh"), text)
+    text = _STRETCH_EH_RX.sub(lambda m: _cap_like(m.group(0), "eh"), text)
+    def _common_stretch(m):
+        w = m.group(1)
+        wl = w.lower()
+        if wl.startswith("no"):
+            return _cap_like(w, "no")
+        if wl.startswith("sto"):
+            return _cap_like(w, "stop")
+        if wl.startswith("he"):
+            return _cap_like(w, "help")
+        if wl.startswith("ple"):
+            return _cap_like(w, "please")
+        return _cap_like(w, "why")
+    text = _STRETCH_COMMON_RX.sub(_common_stretch, text)
+    text = _STRETCH_WORD_RX.sub(_collapse_stretched_word, text)
+    return text
 
 
 def speak_text(slug, text, use_auto=True, extra=None):

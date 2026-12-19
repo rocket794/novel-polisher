@@ -88,6 +88,13 @@ button.upd.avail { background:#2f6fe0; border-color:#5b8ef0; color:#fff; animati
   .scan-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#1f3b2c;color:#9ff5b6;border:1px solid #3c7a57}
   .scan-badge.warn{background:#3b2f1b;color:#ffd27d;border-color:#7a6030}
   .scan-chip{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.07);border:1px solid var(--line);color:var(--muted)}
+  .gloss-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px}
+  details.gloss-det{margin-bottom:12px}
+  details.gloss-det>summary{cursor:pointer;font-size:1.05em;font-weight:600;padding:4px 2px;list-style:none;display:flex;align-items:center;gap:8px;user-select:none}
+  details.gloss-det>summary::-webkit-details-marker{display:none}
+  details.gloss-det>summary::before{content:"\25B6";font-size:11px;color:var(--muted);transition:transform .15s}
+  details.gloss-det[open]>summary::before{transform:rotate(90deg)}
+  details.gloss-det>summary .gcount{font-size:12px;font-weight:500;padding:1px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:var(--muted)}
 </style>
 <link rel="stylesheet" href="/listen/static/listen_tab.css">
 <style id="gt-style">
@@ -282,28 +289,39 @@ html.tv #dispCtl label { color:#f5f5f5; }
 </div>
 <div id="glossary-page" class="page">
   <div class="card">
-    <h3>Characters</h3>
-    <table><thead><tr><th style="width:22%">Name</th><th style="width:16%">Gender / Pronouns</th><th style="width:16%">Call them (optional)</th><th>Notes</th><th style="width:70px"></th><th style="width:40px"></th></tr></thead><tbody id="gchars"></tbody></table>
-    <button id="addChar">Add character</button>
+    <div class="gloss-toolbar">
+      <button id="saveGloss" class="primary">Save Glossary</button>
+      <button id="gClean" type="button" title="Clean automatic glossary entries (no model): removes groups/tribes and sound effects, strips invalid/unverified aliases, merges spelling twins, and prunes no-op terms. Never touches your edited rows (saves a backup first).">Clean Glossary</button>
+      <button id="gApply" type="button" class="green" title="Apply glossary renames, spelling-twin aliases, and terms to all polished chapters instantly (no model). Shows a preview first and saves an Undo backup.">Apply to Chapters</button>
+      <button id="gUndoApply" type="button" style="display:none" title="Undo the last Apply to Chapters run and restore the previous polished chapters">Undo Last Apply</button>
+      <button id="gRestoreLatest" type="button" style="display:none" title="Restore the newest backup from glossary_backups/ in one click">Restore Backup</button>
+      <button id="gRestore" type="button" title="Choose any earlier backup from glossary_backups/ (the current glossary is backed up first)">All Backups…</button>
+      <button id="gAudit" type="button" title="Check every character's aliases against the book (no model): aliases named together with their character as two people, or with the other gender, are listed so you can split them out">Audit Aliases</button>
+      <button id="gReviewJump" type="button" title="Open the model-assisted glossary review panel">Review Glossary</button>
+      <button id="addChar" type="button">+ Add Character</button>
+      <button id="addTerm" type="button">+ Add Term</button>
+      <button id="clearGloss" class="danger" title="Remove all glossary entries so auto-glossary rebuilds them on the next run">Clear Glossary</button>
+    </div>
+    <div class="muted" style="font-size:12px">Rows you edit become your own entries; auto-glossary and Clean Glossary never overwrite them. Click a section below to expand it.</div>
   </div>
-  <div class="card">
-    <h3>Terms</h3>
-    <table><thead><tr><th style="width:25%">Source</th><th style="width:25%">Target</th><th>Notes</th><th style="width:70px"></th><th style="width:40px"></th></tr></thead><tbody id="gterms"></tbody></table>
-    <button id="addTerm">Add term</button>
-  </div>
-  <button id="saveGloss" class="primary">Save glossary</button>
-  <button id="gClean" type="button" title="Clean automatic glossary entries (no model): removes groups/tribes and sound effects, strips invalid/unverified aliases, merges spelling twins, and prunes no-op terms. Never touches your edited rows (saves a backup first).">Clean Glossary</button>
-  <button id="gApply" type="button" class="green" title="Apply glossary renames, spelling-twin aliases, and terms to all polished chapters instantly (no model). Shows a preview first and saves an Undo backup.">Apply to Chapters</button>
-  <button id="gUndoApply" type="button" style="display:none" title="Undo the last Apply to Chapters run and restore the previous polished chapters">Undo Last Apply</button>
-  <button id="clearGloss" class="danger" title="Remove all glossary entries so auto-glossary rebuilds them on the next run">Clear glossary</button>
-  <button id="gAudit" type="button" title="Check every character's aliases against the book (no model): aliases named together with their character as two people, or with the other gender, are listed so you can split them out">Audit aliases</button>
-  <button id="gRestore" type="button" title="Put back an earlier glossary from glossary_backups/ (the current one is backed up first)">Restore backup</button>
-  <span class="muted" style="margin-left:10px">Rows you edit become your own entries; auto-glossary never overwrites them.</span>
-  <div class="card" id="gApplyCard" style="display:none;margin-top:14px"></div>
-  <div class="card" id="gbCard" style="display:none;margin-top:14px"></div>
-  <div class="card" id="gaCard" style="display:none;margin-top:14px"></div>
-  <div class="card" id="grCard" style="margin-top:14px">
-    <h3>Review glossary with a model</h3>
+  <div class="card" id="gApplyCard" style="display:none;margin-bottom:12px"></div>
+  <div class="card" id="gbCard" style="display:none;margin-bottom:12px"></div>
+  <div class="card" id="gaCard" style="display:none;margin-bottom:12px"></div>
+  <details id="gCharsDet" class="card gloss-det">
+    <summary>Characters <span class="gcount" id="gCharsN">0</span></summary>
+    <div style="margin-top:8px">
+      <table><thead><tr><th style="width:22%">Name</th><th style="width:16%">Gender / Pronouns</th><th style="width:16%">Call them (optional)</th><th>Notes</th><th style="width:70px"></th><th style="width:40px"></th></tr></thead><tbody id="gchars"></tbody></table>
+    </div>
+  </details>
+  <details id="gTermsDet" class="card gloss-det">
+    <summary>Terms <span class="gcount" id="gTermsN">0</span></summary>
+    <div style="margin-top:8px">
+      <table><thead><tr><th style="width:25%">Source</th><th style="width:25%">Target</th><th>Notes</th><th style="width:70px"></th><th style="width:40px"></th></tr></thead><tbody id="gterms"></tbody></table>
+    </div>
+  </details>
+  <details id="grDet" class="card gloss-det">
+    <summary>Review glossary with a model</summary>
+    <div id="grCard" style="margin-top:8px">
     <p class="muted">A model checks every automatic character entry, one at a time, and suggests removing labels and titles that are not names ("Woman A", "Her Majesty"), renaming badly written names, adding another name of a character as its alias, or fixing a wrong gender. Nothing changes until you tick suggestions and press Apply. A backup of the glossary is saved first. Stop any time; Start goes on where it stopped.</p>
     <div class="row">
       <label>Model <select id="grModel"></select></label>
@@ -329,7 +347,8 @@ html.tv #dispCtl label { color:#f5f5f5; }
     </div>
     <div id="grSkipped"></div>
     <div id="grProps"></div>
-  </div>
+    </div>
+  </details>
 </div>
 <div id="listen-page" class="page"></div>
 <div id="export-page" class="page">
@@ -630,9 +649,16 @@ function gMergePicker(tr) {
 function renderGlossary() {
   var g = S.gloss || { characters: [], terms: [] };
   var gc = $("gchars"), gt = $("gterms"); gc.innerHTML = ""; gt.innerHTML = "";
-  g.characters.forEach(function (c) { gc.appendChild(gRow("c", c)); });
-  g.terms.forEach(function (t) { gt.appendChild(gRow("t", t)); });
+  var chars = g.characters || [], terms = g.terms || [];
+  chars.forEach(function (c) { gc.appendChild(gRow("c", c)); });
+  terms.forEach(function (t) { gt.appendChild(gRow("t", t)); });
+  if ($("gCharsN")) $("gCharsN").textContent = String(chars.length);
+  if ($("gTermsN")) $("gTermsN").textContent = String(terms.length);
   if ($("gUndoApply")) $("gUndoApply").style.display = g.can_undo_glossary_apply ? "" : "none";
+  if ($("gRestoreLatest")) {
+    $("gRestoreLatest").style.display = g.has_backup ? "" : "none";
+    if (g.latest_backup) $("gRestoreLatest").title = "Restore latest backup (" + g.latest_backup + ") — saves a backup of the current glossary first";
+  }
 }
 function loadGlossary() {
   if (!S.slug) return;
@@ -728,8 +754,39 @@ $("clearGloss").onclick = function () {
     .then(function (j) { S.gloss = j.glossary || { characters: [], terms: [] }; renderGlossary(); banner("Glossary cleared.", "info"); refresh(false); })
     .catch(function (e) { banner(e.message); });
 };
-$("addChar").onclick = function () { $("gchars").appendChild(gRow("c", { name: "" })); };
-$("addTerm").onclick = function () { $("gterms").appendChild(gRow("t", { source: "" })); };
+$("addChar").onclick = function () {
+  if ($("gCharsDet")) $("gCharsDet").open = true;
+  var tr = gRow("c", { name: "" });
+  $("gchars").appendChild(tr);
+  if ($("gCharsN")) $("gCharsN").textContent = String($("gchars").children.length);
+  var inp = tr.querySelector("input[data-k=name]");
+  if (inp) inp.focus();
+};
+$("addTerm").onclick = function () {
+  if ($("gTermsDet")) $("gTermsDet").open = true;
+  var tr = gRow("t", { source: "" });
+  $("gterms").appendChild(tr);
+  if ($("gTermsN")) $("gTermsN").textContent = String($("gterms").children.length);
+  var inp = tr.querySelector("input[data-k=source]");
+  if (inp) inp.focus();
+};
+$("gReviewJump").onclick = function () {
+  if ($("grDet")) { $("grDet").open = true; $("grDet").scrollIntoView({ behavior: "smooth", block: "start" }); }
+};
+$("gRestoreLatest").onclick = function () {
+  if (!S.slug) return;
+  var bk = (S.gloss && S.gloss.latest_backup) ? S.gloss.latest_backup : "the latest backup";
+  if (!confirm("Restore " + bk + "? The current glossary is backed up first so you can always go back.")) return;
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/restore-backup", {})
+    .then(function (j) {
+      S.gloss = j.glossary || S.gloss;
+      renderGlossary();
+      var r = j.result || {};
+      banner("Restored backup " + (r.restored || bk) + " (" + (r.characters || 0) + " characters, " + (r.terms || 0) + " terms).", "info");
+      refresh(false);
+    })
+    .catch(function (e) { banner(e.message); });
+};
 $("saveGloss").onclick = function () {
   if (!S.slug) return;
   api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary", collectGlossary())

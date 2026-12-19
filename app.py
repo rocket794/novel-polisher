@@ -231,12 +231,19 @@ def api_chapter_save(slug, num):
     return jsonify({"ok": True})
 
 
+def _glossary_payload(slug):
+    gl = dict(P.load_glossary(slug))
+    gl["can_undo_glossary_apply"] = P.can_undo_glossary_apply(slug)
+    baks = P.list_glossary_backups(slug)
+    gl["has_backup"] = bool(baks)
+    gl["latest_backup"] = baks[0]["name"] if baks else ""
+    return gl
+
+
 @app.get("/api/projects/<slug>/glossary")
 def api_glossary(slug):
     _proj_or_404(slug)
-    gl = dict(P.load_glossary(slug))
-    gl["can_undo_glossary_apply"] = P.can_undo_glossary_apply(slug)
-    return jsonify(gl)
+    return jsonify(_glossary_payload(slug))
 
 
 def _prep_glossary(slug, d):
@@ -377,9 +384,19 @@ def api_glossary_clean(slug):
         res = P.clean_glossary(slug)
     except RuntimeError as e:
         return err(e, 409)
-    gl = dict(P.load_glossary(slug))
-    gl["can_undo_glossary_apply"] = P.can_undo_glossary_apply(slug)
-    return jsonify({"ok": True, "result": res, "glossary": gl})
+    return jsonify({"ok": True, "result": res, "glossary": _glossary_payload(slug)})
+
+
+@app.post("/api/projects/<slug>/glossary/restore-backup")
+def api_glossary_restore_latest(slug):
+    _proj_or_404(slug)
+    try:
+        res = P.restore_latest_glossary_backup(slug)
+    except FileNotFoundError as e:
+        return err(e, 404)
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "result": res, "glossary": _glossary_payload(slug)})
 
 
 @app.post("/api/projects/<slug>/glossary/apply-preview")

@@ -1,31 +1,30 @@
 {
-  "version": "1.5.0",
-  "tag": "v1.5.0",
+  "version": "1.5.1",
+  "tag": "v1.5.1",
   "released": "2026-12-19",
   "notes": [
-    "Scan Novel pass: scan a book before Chapter 1 to assess prose/translation quality (recommends Full MTL rewrite, Light polish, Light cleanup + TTS, or No polish needed / Listen-ready with one-click Apply preset) and build a clean initial character glossary with spelling-twin clustering.",
-    "Strict glossary & alias guardrails (shared by Scan Novel and late-appearing chapter auto-glossary): stops self-mapping no-op terms (and prunes existing ones automatically), blocks standalone generic titles/honorifics/roles/species as aliases, blocks groups/tribes/factions from being added as characters, and verifies cross-name alias merges while never overwriting your edits.",
-    "Chapter title generation for number-only chapters: chapters whose source title is just 'Chapter N' now generate a short 3-6 word title from the polished chapter text (avoiding the book title and recent chapter titles) and display/export as 'Chapter N: <Chapter Name>'.",
-    "Timeout + condensed fallback fix: an Ollama timeout or error on one try no longer discards a valid finished condensed reply from another try, and error logs include the best attempt's stats."
+    "Clean Glossary button (and automatic post-Scan Novel cleanup): removes pre-existing invalid automatic entries (groups/tribes, sound effects & system chimes like 'Ding'), strips unverified or generic aliases, merges already-split spelling twins (e.g. Felemon/Felomon, Stephen/Steven, Hercules/Heracles, Kain/Cain, Luen/Ruen, Joan/Jeanne), and prunes self-mapping no-op terms — always saving a backup first and never touching user-edited rows.",
+    "Apply Glossary to Chapters (instant, no model): rename a character (old name is automatically preserved as an alias) or unify spelling twins and terms across all polished chapters, titles, and synopsis using longest-first whole-word replacement. Includes a checkbox preview with hit/chapter counts and a one-click Undo Last Apply backup; raw source chapters are never modified.",
+    "Cleaner Scan Novel glossary prompt: blocks sound effects / system chimes and stops echoing prompt labels like 'Character with a twin cluster' into character notes."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72860206,
-        "sha256": "c3a59ce26a8eddb15f685bbf17b54e70b67181fb4beca12d76e194b8b5c80115"
+        "size": 72834515,
+        "sha256": "36665d4bb54178bc7a02f3ea2368dee416dd89eb595c350705b18a394651a351"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32405464,
-        "sha256": "1e6b4397ef99fc7628f0aadb037f19248ee6b04ba6339847a6b87c8a41c0353f"
+        "size": 32378296,
+        "sha256": "e9a77cd41b85d291196187ceaf0ec31095ef59105c473103003899908aa72a29"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10812296,
-      "sha256": "eb2c4d94c804c758b9c4a7c9a216491ccc9431a83894db76134504da58f0ec9e"
+      "size": 10811899,
+      "sha256": "5af46b5d686a61c0ecfb19a0a3e31751bf7c066cacfaf23000adb795b1db277e"
     }
   }
 }

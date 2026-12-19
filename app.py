@@ -234,7 +234,9 @@ def api_chapter_save(slug, num):
 @app.get("/api/projects/<slug>/glossary")
 def api_glossary(slug):
     _proj_or_404(slug)
-    return jsonify(P.load_glossary(slug))
+    gl = dict(P.load_glossary(slug))
+    gl["can_undo_glossary_apply"] = P.can_undo_glossary_apply(slug)
+    return jsonify(gl)
 
 
 def _prep_glossary(slug, d):
@@ -248,13 +250,23 @@ def _prep_glossary(slug, d):
     for c in d.get("characters", []) or []:
         if not isinstance(c, dict):
             continue
-        o = oldc.get(P._key(c.get("name")))
+        prev_name = str(c.pop("_prev_name", "") or "").strip()
+        o = oldc.get(P._key(c.get("name"))) or (oldc.get(P._key(prev_name)) if prev_name else None)
+        renamed = bool(prev_name and P._key(prev_name) != P._key(c.get("name")))
         if "aliases" in c:                                   # 1.4.3: aliases are edited on the Glossary tab
             c["aliases"] = P.alias_list(c.get("aliases"), c.get("name"))
-        same = o and all((o.get(k) or "") == (c.get(k) or "") for k in ("name", "gender", "pronouns", "target", "notes"))
+        if renamed:
+            # 1.5.1: auto-preserve previous name as alias so Apply Glossary to Chapters knows old -> new immediately
+            base_als = list(c.get("aliases") if "aliases" in c else ((o or {}).get("aliases") or []))
+            c["aliases"] = P.alias_list([prev_name] + base_als, c.get("name"))
+        same = (not renamed) and o and all((o.get(k) or "") == (c.get(k) or "") for k in ("name", "gender", "pronouns", "target", "notes"))
         if same and "aliases" in c:
             same = [P._key(a) for a in P.alias_list(o.get("aliases") or [], o.get("name"))] == [P._key(a) for a in c["aliases"]]
         c["auto"] = bool(o and o.get("auto") and same)  # an edited row becomes a user entry the model never overwrites
+        if not c["auto"]:
+            c["edited"] = True
+        elif o and o.get("edited"):
+            c["edited"] = True
         if o:
             c.setdefault("seen", o.get("seen"))
             c.setdefault("first_ch", o.get("first_ch"))
@@ -356,6 +368,48 @@ def api_glossary_split_alias(slug):
         return err(e, 409)
     gl = res.pop("glossary", None)
     return jsonify({"ok": True, "result": res, "glossary": gl})
+
+
+@app.post("/api/projects/<slug>/glossary/clean")
+def api_glossary_clean(slug):
+    _proj_or_404(slug)
+    try:
+        res = P.clean_glossary(slug)
+    except RuntimeError as e:
+        return err(e, 409)
+    gl = dict(P.load_glossary(slug))
+    gl["can_undo_glossary_apply"] = P.can_undo_glossary_apply(slug)
+    return jsonify({"ok": True, "result": res, "glossary": gl})
+
+
+@app.post("/api/projects/<slug>/glossary/apply-preview")
+def api_glossary_apply_preview(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "preview": P.preview_glossary_apply(slug)})
+
+
+@app.post("/api/projects/<slug>/glossary/apply")
+def api_glossary_apply(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    rules = d.get("rules") if isinstance(d.get("rules"), list) else []
+    try:
+        res = P.apply_glossary_to_chapters(slug, rules)
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "result": res})
+
+
+@app.post("/api/projects/<slug>/glossary/apply-undo")
+def api_glossary_apply_undo(slug):
+    _proj_or_404(slug)
+    try:
+        res = P.undo_glossary_apply(slug)
+    except FileNotFoundError as e:
+        return err(e, 404)
+    except RuntimeError as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "result": res})
 
 
 @app.post("/api/projects/<slug>/glossary/clear")

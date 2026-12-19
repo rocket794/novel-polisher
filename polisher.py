@@ -720,6 +720,26 @@ _GENERIC_ALIAS_WORDS = frozenset({
 
 _DIMINUTIVE_WORDS = frozenset({"ah", "a", "xiao", "lao", "er", "zi", "ge", "gege", "jie", "jiejie", "mei", "meimei", "di", "didi"})
 
+# 1.5.1: standalone sound effects, onomatopoeia, and system chimes/UI words (never real characters)
+_SOUND_EFFECT_WORDS = frozenset({
+    "ding", "dong", "bang", "boom", "beep", "boop", "ping", "pong", "crack", "crackle", "snap", "pop",
+    "whoosh", "swoosh", "swish", "thud", "thump", "clang", "clank", "clatter", "crash", "smash", "splash",
+    "sizzle", "buzz", "hum", "whir", "click", "clack", "tick", "tock", "ring", "chime", "gong", "roar",
+    "growl", "hiss", "screech", "shriek", "howl", "bark", "meow", "chirp", "gasp", "sigh", "cough",
+    "sneeze", "ah", "oh", "uh", "um", "hm", "hmm", "eh", "huh", "wow", "hey", "oi", "tsk", "pfft",
+    "haha", "hehe", "hahaha", "system", "notification", "alert", "status", "panel", "interface", "window",
+    "menu", "prompt",
+})
+
+_PROMPT_ECHO_NOTE_RE = re.compile(r"\btwin\s+cluster\b", re.I)
+
+
+def _clean_auto_note(note):
+    s = str(note or "").strip()[:200]
+    if s and _PROMPT_ECHO_NOTE_RE.search(s):
+        return ""
+    return s
+
 _PHONETIC_FIRST_GROUPS = (
     frozenset("ckq"),
     frozenset("lr"),
@@ -941,6 +961,8 @@ def auto_name_problem(name, stats=None):
     if is_group_or_faction_name(n):
         return "group/faction/species"
     words_ = [t for t in toks if not t.isdigit()]
+    if words_ and all(t.lower() in _SOUND_EFFECT_WORDS for t in words_):
+        return "sound effect / system chime"
     if words_ and all(t.lower() in wordcheck.TITLE_WORDS or t.lower() in _GENERIC_ALIAS_WORDS or wordcheck.is_ordinary_word(t, stats) for t in words_):
         return "only titles / ordinary words"
     return ""
@@ -1008,7 +1030,7 @@ def merge_glossary(gl, found, chapter_num, text=None):
             e["seen"] = int(e.get("seen", 1) or 1) + 1
             if e.get("auto"):
                 for f in ("gender", "pronouns", "notes"):
-                    v = str(c.get(f) or "").strip()
+                    v = _clean_auto_note(c.get(f)) if f == "notes" else str(c.get(f) or "").strip()
                     if v and (not (e.get(f) or "").strip() or (e.get(f) or "").lower() == "unknown"):
                         e[f] = v[:200]
             added += _record_gender_change(e, c.get("gender_change"), chapter_num)
@@ -1021,7 +1043,7 @@ def merge_glossary(gl, found, chapter_num, text=None):
             rejected.append("%s (%s)" % (name, why))
             continue
         e = {"name": name, "gender": str(c.get("gender") or "").strip()[:20], "pronouns": str(c.get("pronouns") or "").strip()[:30],
-             "notes": str(c.get("notes") or "").strip()[:200], "auto": True, "first_ch": chapter_num, "seen": 1}
+             "notes": _clean_auto_note(c.get("notes")), "auto": True, "first_ch": chapter_num, "seen": 1}
         gl["characters"].append(e)
         by_name[k] = e
         added += 1
@@ -1134,7 +1156,7 @@ def save_glossary(slug, gl, machine=False):
                 old_tl[_key(oc.get("name"))] = clean_gender_changes(oc.get("gender_changes"))
     for c in gl.get("characters", []) or []:
         if isinstance(c, dict) and str(c.get("name") or "").strip():
-            e = {k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "first_ch", "seen") if c.get(k) not in (None, "")}
+            e = {k: c.get(k) for k in ("name", "gender", "pronouns", "target", "notes", "auto", "edited", "first_ch", "seen") if c.get(k) not in (None, "")}
             al = alias_list(c.get("aliases") or [], c.get("name"))
             if al:
                 e["aliases"] = al        # 1.3.8: other names of this character; 1.4.3: shown and edited on the Glossary tab
@@ -2242,6 +2264,8 @@ def _scan_worker(slug):
             except Exception as e:
                 log_event("scan glossary batch %d (%s) warning: %s" % (bi, slug, e))
 
+        _scan_set(stage="cleaning", stage_label="Cleaning existing glossary entries & spelling twins...", progress="Step 3/3: cleaning glossary")
+        cleaned = clean_glossary(slug)
         with _LOCK:
             gl_after = load_glossary(slug)
             after_chars = len(gl_after.get("characters", []))
@@ -2266,6 +2290,12 @@ def _scan_worker(slug):
             "terms_added": terms_added,
             "total_characters": after_chars,
             "total_terms": after_terms,
+            "cleaned": {
+                "removed_characters": cleaned.get("removed_characters", 0),
+                "removed_aliases": cleaned.get("removed_aliases", 0),
+                "merged_twins": cleaned.get("merged_twins", 0),
+                "removed_terms": cleaned.get("removed_terms", 0),
+            },
         }
         write_json(_scan_path(slug), res)
         log_event("scan finished (%s): recommended=%s, +%d chars, +%d twin aliases, +%d terms"
@@ -2274,3 +2304,423 @@ def _scan_worker(slug):
     except Exception as e:
         log_event("scan failed (%s): %s" % (slug, str(e)[:300]))
         _scan_set(running=False, stage="error", stage_label="Scan failed", progress="", error=str(e)[:300])
+
+
+# ---------------------------------------------------------------- 1.5.1: Clean Glossary + Apply Glossary to Chapters
+def _is_user_edited(entry):
+    """True when a glossary entry was created or edited by the user (protected from automatic cleaning)."""
+    if not isinstance(entry, dict):
+        return False
+    return bool(entry.get("edited")) or not bool(entry.get("auto"))
+
+
+def _are_mergeable_twins(a, b):
+    """1.5.1: True when two automatic character rows are spelling/transliteration twins (or title + twin like
+    'Count Felomon' and 'Felemon') that can be safely merged into one canonical character."""
+    na = str(a.get("name") or "").strip()
+    nb = str(b.get("name") or "").strip()
+    if not na or not nb:
+        return False
+    if title_conflict(na, b) or title_conflict(nb, a):
+        return False
+    ga = _norm_gender(a.get("gender"))
+    gb = _norm_gender(b.get("gender"))
+    if ga in ("male", "female") and gb in ("male", "female") and ga != gb:
+        return False
+    if is_spelling_twin(na, nb):
+        return True
+    # Title + single-name twin: e.g. "Count Felomon" and "Felomon" / "Felemon", or "Lady Joan" and "Jeanne"
+    ca = _core_name_tokens(na)
+    cb = _core_name_tokens(nb)
+    if len(ca) == 1 and len(cb) == 1 and len(ca[0]) >= 4 and len(cb[0]) >= 4:
+        if ca[0] == cb[0] or is_spelling_twin(ca[0], cb[0]):
+            return True
+    return False
+
+
+def _canonical_rank(c):
+    """Higher tuple wins as canonical name when merging two automatic spelling-twin rows."""
+    name = str(c.get("name") or "").strip()
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]+", name)]
+    has_title = 1 if (len(toks) >= 2 and (toks[0] in _GENERIC_ALIAS_WORDS or toks[0] in wordcheck.TITLE_WORDS)) else 0
+    seen = int(c.get("seen") or 1)
+    first_ch = int(c.get("first_ch") or 999999)
+    has_gender = 1 if _norm_gender(c.get("gender")) in ("male", "female", "nonbinary") else 0
+    has_notes = 1 if _clean_auto_note(c.get("notes")) else 0
+    # Prefer untitled canonical name over titled variant, then higher seen, earlier chapter, better metadata
+    return (1 - has_title, seen, has_gender + has_notes, -first_ch, -len(name))
+
+
+def clean_glossary(slug):
+    """1.5.1: Clean existing glossary entries without touching user-edited rows:
+      1. Remove non-edited character entries that fail auto_name_problem (groups/tribes, sound effects, titles).
+      2. Strip non-edited character aliases failing alias_problem or can_verify_alias.
+      3. Merge already-split non-edited spelling-twin character rows into one canonical character.
+      4. Prune self-mapping no-op terms.
+    Always saves a glossary backup first if changes are made."""
+    with _LOCK:
+        raw_gl = read_json(pdir(slug) / "glossary.json", None)
+        if not isinstance(raw_gl, dict):
+            raw_gl = empty_glossary()
+        raw_terms = [t for t in (raw_gl.get("terms") or []) if isinstance(t, dict)]
+        gl = load_glossary(slug)
+        removed_terms = sum(1 for t in raw_terms if is_noop_term(t.get("source"), t.get("target")))
+
+        removed_characters = 0
+        removed_aliases = 0
+        merged_twins = 0
+        details = []
+
+        # Step 1 & 2: filter invalid non-edited characters and clean their aliases + prompt-echo notes
+        kept = []
+        for c in gl.get("characters", []) or []:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            if not name:
+                continue
+            if _is_user_edited(c):
+                kept.append(c)
+                continue
+            why = auto_name_problem(name)
+            if why:
+                removed_characters += 1
+                details.append("Removed character '%s' (%s)" % (name, why))
+                continue
+            if c.get("notes"):
+                cn = _clean_auto_note(c.get("notes"))
+                if cn != c.get("notes"):
+                    c["notes"] = cn
+            als = alias_list(c.get("aliases") or [], name)
+            if als:
+                good_als = []
+                for a in als:
+                    if alias_problem(a) or title_conflict(a, c) or not can_verify_alias(a, c):
+                        removed_aliases += 1
+                        details.append("Removed alias '%s' from '%s'" % (a, name))
+                    else:
+                        good_als.append(a)
+                c["aliases"] = good_als
+            kept.append(c)
+
+        # Step 3: merge already-split non-edited spelling-twin rows
+        merged_into = {}  # index -> canonical index
+        for i in range(len(kept)):
+            if i in merged_into or _is_user_edited(kept[i]):
+                continue
+            for j in range(i + 1, len(kept)):
+                if j in merged_into or _is_user_edited(kept[j]):
+                    continue
+                if _are_mergeable_twins(kept[i], kept[j]):
+                    # Pick higher-ranked canonical entry
+                    if _canonical_rank(kept[j]) > _canonical_rank(kept[i]):
+                        canon_idx, src_idx = j, i
+                    else:
+                        canon_idx, src_idx = i, j
+                    canon, src_c = kept[canon_idx], kept[src_idx]
+                    src_name = str(src_c.get("name") or "").strip()
+                    canon_name = str(canon.get("name") or "").strip()
+                    cand_als = list(canon.get("aliases") or [])
+                    if src_name and not alias_problem(src_name) and not title_conflict(src_name, canon):
+                        cand_als.append(src_name)
+                    for a in (src_c.get("aliases") or []):
+                        if not alias_problem(a) and not title_conflict(a, canon) and can_verify_alias(a, canon):
+                            cand_als.append(a)
+                    canon["aliases"] = alias_list(cand_als, canon_name)
+                    canon["seen"] = int(canon.get("seen") or 1) + int(src_c.get("seen") or 1)
+                    if src_c.get("first_ch") and (not canon.get("first_ch") or int(src_c["first_ch"]) < int(canon["first_ch"])):
+                        canon["first_ch"] = src_c["first_ch"]
+                    for f in ("gender", "pronouns", "notes"):
+                        sv = _clean_auto_note(src_c.get(f)) if f == "notes" else str(src_c.get(f) or "").strip()
+                        if sv and (not (canon.get(f) or "").strip() or (canon.get(f) or "").lower() == "unknown"):
+                            canon[f] = sv[:200]
+                    merged_into[src_idx] = canon_idx
+                    merged_twins += 1
+                    details.append("Merged twin '%s' -> '%s'" % (src_name, canon_name))
+                    if src_idx == i:
+                        break
+
+        final_chars = [c for idx, c in enumerate(kept) if idx not in merged_into]
+        gl["characters"] = final_chars
+
+        changed = bool(removed_characters or removed_aliases or merged_twins or removed_terms)
+        bk = ""
+        if changed:
+            bk = backup_glossary(slug)
+            save_glossary(slug, gl, machine=True)
+            log_event("clean_glossary (%s): -%d chars, -%d aliases, %d twin merges, -%d no-op terms (backup %s)"
+                      % (slug, removed_characters, removed_aliases, merged_twins, removed_terms, bk))
+        return {
+            "removed_characters": removed_characters,
+            "removed_aliases": removed_aliases,
+            "merged_twins": merged_twins,
+            "removed_terms": removed_terms,
+            "total_characters": len(gl["characters"]),
+            "total_terms": len(gl["terms"]),
+            "details": details[:100],
+            "backup": bk,
+        }
+
+
+def _undo_apply_path(slug):
+    return pdir(slug) / "glossary_apply_undo.json"
+
+
+def can_undo_glossary_apply(slug):
+    return _undo_apply_path(slug).is_file()
+
+
+def _is_safe_replace_alias(alias):
+    """1.5.1: True when an alias is safe for deterministic whole-book replacement (never a generic single word/title)."""
+    s = str(alias or "").strip()
+    if not s or len(s) < 2:
+        return False
+    if alias_problem(s):
+        return False
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", s))]
+    if len(toks) == 1:
+        w = toks[0]
+        if w in _GENERIC_ALIAS_WORDS or w in wordcheck.TITLE_WORDS or w in _SOUND_EFFECT_WORDS or wordcheck.is_ordinary_word(w):
+            return False
+    return True
+
+
+def build_glossary_replace_rules(gl):
+    """1.5.1: Build deterministic longest-first whole-word replacement rules from glossary terms and safe character
+    aliases/targets. Excludes unsafe single generic words (Boss, King, Elder, Goblin, System, etc.)."""
+    by_src = {}  # lower_src -> {"source": ..., "target": ..., "kind": ...}
+
+    # 1. Terms (explicit source -> target where source != target)
+    for t in (gl or {}).get("terms", []) or []:
+        if not isinstance(t, dict):
+            continue
+        src = str(t.get("source") or "").strip()
+        tgt = str(t.get("target") or "").strip()
+        if not src or not tgt or _key(src) == _key(tgt):
+            continue
+        by_src.setdefault(_key(src), {"source": src, "target": tgt, "kind": "term"})
+
+    # 2. Characters (target override + safe aliases -> canonical name/target)
+    for c in (gl or {}).get("characters", []) or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        canon = str(c.get("target") or "").strip() or name
+        if _key(name) != _key(canon) and _is_safe_replace_alias(name):
+            by_src.setdefault(_key(name), {"source": name, "target": canon, "kind": "character"})
+        for a in alias_list(c.get("aliases") or [], name):
+            if _key(a) == _key(canon):
+                continue
+            if not _is_safe_replace_alias(a):
+                continue
+            by_src.setdefault(_key(a), {"source": a, "target": canon, "kind": "alias"})
+
+    rules = list(by_src.values())
+    rules.sort(key=lambda r: (-len(r["source"]), r["source"].lower()))
+    for idx, r in enumerate(rules):
+        r["id"] = "r%d" % idx
+    return rules
+
+
+def _compile_replace_engine(rules):
+    """Compile a single-pass longest-first whole-word regex + exact lookup map for rules."""
+    ordered = sorted(rules, key=lambda r: (-len(r["source"]), r["source"].lower()))
+    if not ordered:
+        return None, {}
+    pat = r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(r["source"]) for r in ordered) + r")(?![A-Za-z0-9_])"
+    rx = re.compile(pat)
+    lut = {r["source"]: r for r in ordered}
+    return rx, lut
+
+
+def preview_glossary_apply(slug):
+    """1.5.1: Dry-run scan of all polished chapters, polished titles, and polished synopsis (never touches raw sources)."""
+    proj = load_project(slug)
+    gl = load_glossary(slug)
+    rules = build_glossary_replace_rules(gl)
+    if not rules:
+        return {"rules": [], "total_hits": 0, "total_chapters": 0, "can_undo": can_undo_glossary_apply(slug)}
+
+    rx, lut = _compile_replace_engine(rules)
+    hits_by_src = {r["source"]: 0 for r in rules}
+    chs_by_src = {r["source"]: set() for r in rules}
+    all_chs = set()
+
+    for ch in proj.get("chapters", []) or []:
+        num = int(ch.get("num") or 0)
+        p = pol_path(slug, num)
+        txt = read_text(p) if p.is_file() else ""
+        pt = str(ch.get("polished_title") or "")
+        if not txt and not pt:
+            continue
+        for blob in (txt, pt):
+            if not blob:
+                continue
+            for m in rx.finditer(blob):
+                s = m.group(0)
+                if s in hits_by_src:
+                    hits_by_src[s] += 1
+                    chs_by_src[s].add(num)
+                    all_chs.add(num)
+
+    syn = str(proj.get("synopsis_polished") or "")
+    if syn:
+        for m in rx.finditer(syn):
+            s = m.group(0)
+            if s in hits_by_src:
+                hits_by_src[s] += 1
+
+    active = []
+    total_hits = 0
+    for r in rules:
+        h = hits_by_src[r["source"]]
+        if h > 0:
+            total_hits += h
+            active.append({
+                "id": r["id"],
+                "source": r["source"],
+                "target": r["target"],
+                "kind": r["kind"],
+                "hits": h,
+                "chapters": len(chs_by_src[r["source"]]),
+            })
+    return {
+        "rules": active,
+        "total_hits": total_hits,
+        "total_chapters": len(all_chs),
+        "can_undo": can_undo_glossary_apply(slug),
+    }
+
+
+def apply_glossary_to_chapters(slug, selected_rules):
+    """1.5.1: Apply selected whole-word replacement rules to polished chapters, polished titles, and polished synopsis.
+    Saves a lightweight Undo backup (glossary_apply_undo.json) before writing. Never modifies raw source chapters."""
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before applying glossary replacements")
+        if SCAN_JOB.get("running"):
+            raise RuntimeError("a novel scan is running; wait for it to finish first")
+        clean_rules = []
+        seen_src = set()
+        for r in (selected_rules or []):
+            if not isinstance(r, dict):
+                continue
+            s = str(r.get("source") or "").strip()
+            t = str(r.get("target") or "").strip()
+            if not s or not t or _key(s) == _key(t) or s in seen_src:
+                continue
+            seen_src.add(s)
+            clean_rules.append({"source": s, "target": t})
+        if not clean_rules:
+            return {"replaced": 0, "chapters_updated": 0, "titles_updated": 0, "synopsis_updated": False,
+                    "can_undo": can_undo_glossary_apply(slug)}
+
+        rx, lut = _compile_replace_engine(clean_rules)
+        proj = load_project(slug)
+        undo_chapters = {}
+        replaced = 0
+        chapters_updated = 0
+        titles_updated = 0
+        synopsis_updated = False
+        proj_changed = False
+
+        def _sub(text):
+            cnt = [0]
+            def _rep(m):
+                cnt[0] += 1
+                return lut[m.group(0)]["target"]
+            out = rx.sub(_rep, text)
+            return out, cnt[0]
+
+        for ch in proj.get("chapters", []) or []:
+            num = int(ch.get("num") or 0)
+            p = pol_path(slug, num)
+            old_txt = read_text(p) if p.is_file() else ""
+            old_pt = str(ch.get("polished_title") or "")
+            if not old_txt and not old_pt:
+                continue
+            new_txt, c_txt = _sub(old_txt) if old_txt else (old_txt, 0)
+            new_pt, c_pt = _sub(old_pt) if old_pt else (old_pt, 0)
+            if c_txt > 0 or c_pt > 0:
+                undo_chapters[str(num)] = {"text": old_txt if c_txt > 0 else None, "title": old_pt if c_pt > 0 else None}
+                if c_txt > 0:
+                    write_text(p, new_txt)
+                    chapters_updated += 1
+                    replaced += c_txt
+                if c_pt > 0:
+                    ch["polished_title"] = new_pt
+                    titles_updated += 1
+                    replaced += c_pt
+                    proj_changed = True
+
+        old_syn = str(proj.get("synopsis_polished") or "")
+        undo_syn = None
+        if old_syn:
+            new_syn, c_syn = _sub(old_syn)
+            if c_syn > 0:
+                undo_syn = old_syn
+                proj["synopsis_polished"] = new_syn
+                synopsis_updated = True
+                replaced += c_syn
+                proj_changed = True
+
+        if replaced > 0:
+            undo_payload = {
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "rules": clean_rules,
+                "chapters": undo_chapters,
+                "synopsis_polished": undo_syn,
+            }
+            write_json(_undo_apply_path(slug), undo_payload)
+            if proj_changed:
+                save_project(slug, proj)
+            log_event("apply_glossary (%s): %d replacements across %d chapters, %d titles, synopsis=%s"
+                      % (slug, replaced, chapters_updated, titles_updated, synopsis_updated))
+
+        return {
+            "replaced": replaced,
+            "chapters_updated": chapters_updated,
+            "titles_updated": titles_updated,
+            "synopsis_updated": synopsis_updated,
+            "can_undo": can_undo_glossary_apply(slug),
+        }
+
+
+def undo_glossary_apply(slug):
+    """1.5.1: Restore pre-apply polished chapters, titles, and synopsis from glossary_apply_undo.json."""
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before undoing")
+        up = _undo_apply_path(slug)
+        if not up.is_file():
+            raise FileNotFoundError("no glossary apply backup to undo")
+        data = read_json(up, {}) or {}
+        proj = load_project(slug)
+        by_num = {str(int(c.get("num") or 0)): c for c in (proj.get("chapters") or [])}
+        restored_chapters = 0
+        proj_changed = False
+        for k, snap in (data.get("chapters") or {}).items():
+            if not isinstance(snap, dict):
+                continue
+            num = int(k)
+            if snap.get("text") is not None:
+                write_text(pol_path(slug, num), snap["text"])
+                restored_chapters += 1
+            if snap.get("title") is not None and k in by_num:
+                by_num[k]["polished_title"] = snap["title"]
+                proj_changed = True
+        restored_synopsis = False
+        if data.get("synopsis_polished") is not None:
+            proj["synopsis_polished"] = data["synopsis_polished"]
+            restored_synopsis = True
+            proj_changed = True
+        if proj_changed:
+            save_project(slug, proj)
+        try:
+            up.unlink()
+        except OSError:
+            pass
+        log_event("undo_glossary_apply (%s): restored %d chapters, synopsis=%s" % (slug, restored_chapters, restored_synopsis))
+        return {"restored_chapters": restored_chapters, "restored_synopsis": restored_synopsis, "can_undo": False}

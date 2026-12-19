@@ -292,10 +292,14 @@ html.tv #dispCtl label { color:#f5f5f5; }
     <button id="addTerm">Add term</button>
   </div>
   <button id="saveGloss" class="primary">Save glossary</button>
+  <button id="gClean" type="button" title="Clean automatic glossary entries (no model): removes groups/tribes and sound effects, strips invalid/unverified aliases, merges spelling twins, and prunes no-op terms. Never touches your edited rows (saves a backup first).">Clean Glossary</button>
+  <button id="gApply" type="button" class="green" title="Apply glossary renames, spelling-twin aliases, and terms to all polished chapters instantly (no model). Shows a preview first and saves an Undo backup.">Apply to Chapters</button>
+  <button id="gUndoApply" type="button" style="display:none" title="Undo the last Apply to Chapters run and restore the previous polished chapters">Undo Last Apply</button>
   <button id="clearGloss" class="danger" title="Remove all glossary entries so auto-glossary rebuilds them on the next run">Clear glossary</button>
   <button id="gAudit" type="button" title="Check every character's aliases against the book (no model): aliases named together with their character as two people, or with the other gender, are listed so you can split them out">Audit aliases</button>
   <button id="gRestore" type="button" title="Put back an earlier glossary from glossary_backups/ (the current one is backed up first)">Restore backup</button>
   <span class="muted" style="margin-left:10px">Rows you edit become your own entries; auto-glossary never overwrites them.</span>
+  <div class="card" id="gApplyCard" style="display:none;margin-top:14px"></div>
   <div class="card" id="gbCard" style="display:none;margin-top:14px"></div>
   <div class="card" id="gaCard" style="display:none;margin-top:14px"></div>
   <div class="card" id="grCard" style="margin-top:14px">
@@ -628,6 +632,7 @@ function renderGlossary() {
   var gc = $("gchars"), gt = $("gterms"); gc.innerHTML = ""; gt.innerHTML = "";
   g.characters.forEach(function (c) { gc.appendChild(gRow("c", c)); });
   g.terms.forEach(function (t) { gt.appendChild(gRow("t", t)); });
+  if ($("gUndoApply")) $("gUndoApply").style.display = g.can_undo_glossary_apply ? "" : "none";
 }
 function loadGlossary() {
   if (!S.slug) return;
@@ -636,8 +641,10 @@ function loadGlossary() {
 function collectGlossary() {
   var out = { characters: [], terms: [] };
   [].forEach.call($("gchars").children, function (tr) {
+    var origName = (tr._orig && tr._orig.name) ? String(tr._orig.name).trim() : "";
     var o = Object.assign({}, tr._orig || {});
     [].forEach.call(tr.querySelectorAll("input"), function (i) { o[i.dataset.k] = i.value.trim(); });
+    if (origName && o.name && origName.toLowerCase() !== o.name.toLowerCase()) o._prev_name = origName;
     var pr = (o.pronouns || "").toLowerCase();
     if (pr.indexOf("she") >= 0) o.gender = "female"; else if (pr.indexOf("he") === 0 || pr.indexOf("he/") >= 0) o.gender = "male";
     if (o.pronouns === "male" || o.pronouns === "female") { o.gender = o.pronouns; o.pronouns = o.gender === "male" ? "he/him" : "she/her"; }
@@ -726,7 +733,105 @@ $("addTerm").onclick = function () { $("gterms").appendChild(gRow("t", { source:
 $("saveGloss").onclick = function () {
   if (!S.slug) return;
   api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary", collectGlossary())
-    .then(function (j) { S.gloss = j.glossary; renderGlossary(); banner("Glossary saved.", "info"); refresh(false); })
+    .then(function (j) {
+      var prevUndo = S.gloss && S.gloss.can_undo_glossary_apply;
+      S.gloss = j.glossary || { characters: [], terms: [] };
+      S.gloss.can_undo_glossary_apply = !!prevUndo;
+      renderGlossary(); banner("Glossary saved.", "info"); refresh(false);
+    })
+    .catch(function (e) { banner(e.message); });
+};
+$("gClean").onclick = function () {
+  if (!S.slug) return;
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/clean", {})
+    .then(function (j) {
+      S.gloss = j.glossary || S.gloss;
+      renderGlossary();
+      var r = j.result || {};
+      var total = (r.removed_characters || 0) + (r.removed_aliases || 0) + (r.merged_twins || 0) + (r.removed_terms || 0);
+      if (!total) {
+        banner("Glossary is already clean (no invalid entries, bad aliases, split twins, or no-op terms found).", "info");
+      } else {
+        banner("Cleaned glossary: -" + (r.removed_characters || 0) + " invalid characters, -" + (r.removed_aliases || 0) +
+          " bad aliases, " + (r.merged_twins || 0) + " spelling twins merged, -" + (r.removed_terms || 0) +
+          " no-op terms" + (r.backup ? " (backup: glossary_backups/" + r.backup + ")" : "") + ".", "info");
+      }
+      refresh(false);
+    })
+    .catch(function (e) { banner(e.message); });
+};
+function renderApplyPreview(prev) {
+  var box = $("gApplyCard");
+  if (!box) return;
+  var rules = (prev && prev.rules) || [];
+  if ($("gUndoApply")) $("gUndoApply").style.display = (prev && prev.can_undo) ? "" : "none";
+  box.style.display = "";
+  if (!rules.length) {
+    box.innerHTML = "<h3 style='margin-top:0'>Apply Glossary to Chapters</h3>" +
+      "<p class='muted'>No matches found in polished chapters for your current glossary renames, spelling-twin aliases, or terms.</p>" +
+      "<button id='gApplyCancel' type='button'>Close</button>";
+    $("gApplyCancel").onclick = function () { box.style.display = "none"; };
+    return;
+  }
+  var rows = rules.map(function (r, idx) {
+    return "<tr><td style='width:30px'><input type='checkbox' class='gApplyChk' data-i='" + idx + "' checked></td>" +
+      "<td><strong>" + esc(r.source) + "</strong> → <strong>" + esc(r.target) + "</strong></td>" +
+      "<td class='muted'>" + esc(r.kind) + "</td>" +
+      "<td>" + r.hits + " hit" + (r.hits === 1 ? "" : "s") + " in " + r.chapters + " chapter" + (r.chapters === 1 ? "" : "s") + "</td></tr>";
+  }).join("");
+  box.innerHTML = "<h3 style='margin-top:0'>Apply Glossary to Chapters — Preview</h3>" +
+    "<p class='muted'>Found <strong>" + (prev.total_hits || 0) + "</strong> replacement" + ((prev.total_hits || 0) === 1 ? "" : "s") +
+    " across <strong>" + (prev.total_chapters || 0) + "</strong> polished chapter" + ((prev.total_chapters || 0) === 1 ? "" : "s") +
+    " (raw source chapters are never modified; an Undo backup is saved first). Untick any rule you do not want to apply:</p>" +
+    "<table><thead><tr><th></th><th>Replacement</th><th>Type</th><th>Matches</th></tr></thead><tbody>" + rows + "</tbody></table>" +
+    "<div class='row' style='margin-top:10px;gap:8px'>" +
+      "<button id='gApplyRun' type='button' class='green'>Apply Selected</button>" +
+      "<button id='gApplyCancel' type='button'>Cancel</button>" +
+    "</div>";
+  $("gApplyCancel").onclick = function () { box.style.display = "none"; };
+  $("gApplyRun").onclick = function () {
+    var chosen = [];
+    [].forEach.call(box.querySelectorAll(".gApplyChk"), function (chk) {
+      if (chk.checked) chosen.push(rules[parseInt(chk.dataset.i, 10)]);
+    });
+    if (!chosen.length) { banner("Tick at least one replacement rule to apply."); return; }
+    api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/apply", { rules: chosen })
+      .then(function (j) {
+        var r = j.result || {};
+        box.style.display = "none";
+        if (S.gloss) S.gloss.can_undo_glossary_apply = !!r.can_undo;
+        if ($("gUndoApply")) $("gUndoApply").style.display = r.can_undo ? "" : "none";
+        banner("Replaced " + (r.replaced || 0) + " occurrence" + ((r.replaced || 0) === 1 ? "" : "s") +
+          " across " + (r.chapters_updated || 0) + " chapter" + ((r.chapters_updated || 0) === 1 ? "" : "s") +
+          (r.titles_updated ? (" and " + r.titles_updated + " title" + (r.titles_updated === 1 ? "" : "s")) : "") +
+          (r.synopsis_updated ? " (plus synopsis)" : "") + ". Use Undo Last Apply to revert.", "info");
+        refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); });
+      })
+      .catch(function (e) { banner(e.message); });
+  };
+}
+$("gApply").onclick = function () {
+  if (!S.slug) return;
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary", collectGlossary())
+    .then(function (j) {
+      if (j && j.glossary) { S.gloss = j.glossary; renderGlossary(); }
+      return api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/apply-preview", {});
+    })
+    .then(function (j) { renderApplyPreview(j.preview); })
+    .catch(function (e) { banner(e.message); });
+};
+$("gUndoApply").onclick = function () {
+  if (!S.slug) return;
+  if (!confirm("Undo the last Apply to Chapters run and restore the previous polished chapters?")) return;
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/apply-undo", {})
+    .then(function (j) {
+      var r = j.result || {};
+      if (S.gloss) S.gloss.can_undo_glossary_apply = false;
+      $("gUndoApply").style.display = "none";
+      banner("Restored " + (r.restored_chapters || 0) + " chapter" + ((r.restored_chapters || 0) === 1 ? "" : "s") +
+        (r.restored_synopsis ? " and synopsis" : "") + " from Undo backup.", "info");
+      refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); });
+    })
     .catch(function (e) { banner(e.message); });
 };
 $("btnExport").onclick = function () {

@@ -10,19 +10,19 @@
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72834515,
-        "sha256": "36665d4bb54178bc7a02f3ea2368dee416dd89eb595c350705b18a394651a351"
+        "size": 72910111,
+        "sha256": "02cf1786f789a44f74abb11ecdc622ceb8c300338a3424b2ceb26b8d39890aa6"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32378296,
-        "sha256": "e9a77cd41b85d291196187ceaf0ec31095ef59105c473103003899908aa72a29"
+        "size": 32451906,
+        "sha256": "99583b4164888322b0d25e54f3793497888aca72aeccef346b59e1e9d7b2352a"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10811899,
-      "sha256": "5af46b5d686a61c0ecfb19a0a3e31751bf7c066cacfaf23000adb795b1db277e"
+      "size": 10813003,
+      "sha256": "912937d361d0a9bcec86e0d1451413baf6780107c91f3d455894fb3404d17305"
     }
   }
 }

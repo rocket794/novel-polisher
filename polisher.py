@@ -3399,3 +3399,367 @@ def _regen_titles_worker(slug, todo, scope):
     except Exception as e:
         log_event("regen_titles failed (%s): %s" % (slug, str(e)[:300]))
         _regen_set(running=False, state="error", error=str(e)[:300], message="Title regeneration failed")
+
+
+# ---------------------------------------------------------------- 1.5.5: 1-Click "Fix & Check Novel" pipeline
+ONE_CLICK_FIX_JOB = {
+    "running": False, "slug": None, "step": 0, "total_steps": 5,
+    "stage": "idle", "message": "", "state": "idle", "error": "",
+}
+_OCF_STOP = threading.Event()
+_OCF_THREAD = None
+
+
+def _ocf_busy():
+    with _LOCK:
+        return "Fix & Check Novel is running" if ONE_CLICK_FIX_JOB.get("running") else ""
+
+
+BUSY_CHECKS.append(_ocf_busy)
+
+
+def _ocf_path(slug):
+    return pdir(slug) / "one_click_fix.json"
+
+
+def one_click_fix_result(slug):
+    d = read_json(_ocf_path(slug), None)
+    return d if isinstance(d, dict) else None
+
+
+def one_click_fix_status(slug=None):
+    with _LOCK:
+        j = dict(ONE_CLICK_FIX_JOB)
+    if slug and j.get("running") and j.get("slug") != slug:
+        j["other_running"] = True
+        j["other_slug"] = j.get("slug")
+        j["running"] = False
+    if slug:
+        j["result"] = one_click_fix_result(slug)
+    return j
+
+
+def _ocf_set(**kw):
+    with _LOCK:
+        ONE_CLICK_FIX_JOB.update(kw)
+
+
+def start_one_click_fix(slug):
+    global _OCF_THREAD
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before running Fix & Check Novel")
+        for chk in BUSY_CHECKS:
+            try:
+                why = chk()
+            except Exception:
+                why = ""
+            if why:
+                raise RuntimeError(why)
+        proj = load_project(slug)
+        if not any(c.get("status") == "done" for c in (proj.get("chapters") or [])):
+            raise RuntimeError("no polished chapters yet; polish at least one chapter first")
+        _OCF_STOP.clear()
+        ONE_CLICK_FIX_JOB.update({
+            "running": True,
+            "slug": slug,
+            "step": 1,
+            "total_steps": 5,
+            "stage": "clean_glossary",
+            "message": "Step 1/5: Cleaning glossary...",
+            "state": "running",
+            "error": "",
+        })
+        _OCF_THREAD = threading.Thread(target=_one_click_fix_worker, args=(slug,), daemon=True)
+        _OCF_THREAD.start()
+    return one_click_fix_status(slug)
+
+
+def stop_one_click_fix():
+    with _LOCK:
+        if ONE_CLICK_FIX_JOB.get("running"):
+            _OCF_STOP.set()
+            ONE_CLICK_FIX_JOB["message"] = "Stopping Fix & Check Novel..."
+    return one_click_fix_status()
+
+
+def _run_qc_core(slug, settings, prompts, book_title):
+    """Run whole-book code audit + 1-call model prose review and save quality_check.json. Returns result dict."""
+    audit = audit_polished_novel(slug)
+    done_nums = audit.get("done_nums") or []
+    sample_nums = []
+    if done_nums:
+        n = len(done_nums)
+        for frac in (0.10, 0.50, 0.85):
+            idx = max(0, min(n - 1, int(round((n - 1) * frac))))
+            cn = done_nums[idx]
+            if cn not in sample_nums:
+                sample_nums.append(cn)
+        worst = audit.get("worst_ratio_chapter")
+        if worst and worst not in sample_nums and (
+            worst in audit.get("condensed_chapters", [])
+            or any(x["num"] == worst for x in audit.get("low_ratio_chapters", []))
+        ):
+            sample_nums.append(worst)
+
+    excerpt_blocks = []
+    for cn in sample_nums[:4]:
+        txt = read_text(pol_path(slug, cn))
+        excerpt_blocks.append("--- Chapter %d ---\n%s" % (cn, _excerpt_words(txt, 620)))
+
+    audit_summary = (
+        "done=%d/%d, errors=%d, condensed=%d, low_ratio=%d, high_ratio=%d, cjk=%d, preambles=%d, "
+        "dup_titles=%d chapters, ununified_glossary_hits=%d across %d chapters"
+        % (audit["done_chapters"], audit["total_chapters"], len(audit["error_chapters"]),
+           len(audit["condensed_chapters"]), len(audit["low_ratio_chapters"]), len(audit["high_ratio_chapters"]),
+           len(audit["cjk_chapters"]), len(audit["preamble_chapters"]), audit["duplicate_title_chapters"],
+           audit["glossary_hits"], audit["glossary_hit_chapters"])
+    )
+
+    verdict, score, summary, issues = "ready", 8, "Polished prose looks clean and readable.", []
+    rec_action, rec_mode, rec_reason = "none", "", ""
+    qsec = prompts.get("polish_quality_check", {})
+    if qsec and excerpt_blocks:
+        try:
+            raw_q, _r = ollama_chat(
+                settings,
+                qsec.get("system", ""),
+                fill(qsec.get("user", ""), {
+                    "book_title": book_title,
+                    "audit_summary": audit_summary,
+                    "excerpts": "\n\n".join(excerpt_blocks),
+                }),
+                fmt="json",
+                temperature=0.1,
+            )
+            pq = _parse_json_obj(raw_q) or {}
+            v = str(pq.get("verdict") or "").strip().lower()
+            if v in ("ready", "targeted_fix", "second_pass"):
+                verdict = v
+            try:
+                sc = int(pq.get("score"))
+                if 1 <= sc <= 10:
+                    score = sc
+            except (TypeError, ValueError):
+                pass
+            if str(pq.get("summary") or "").strip():
+                summary = str(pq.get("summary")).strip()[:360]
+            issues = [str(x).strip()[:80] for x in (pq.get("issues") or []) if str(x).strip()][:6]
+            ra = str(pq.get("recommended_action") or "").strip().lower()
+            if ra in ("none", "apply_glossary", "repolish_flagged", "second_pass_from_source", "second_pass_over_polished"):
+                rec_action = ra
+            rm = str(pq.get("recommended_mode") or "").strip().lower()
+            if rm in ("full_mtl", "light_polish", "tts_clean"):
+                rec_mode = rm
+            rec_reason = str(pq.get("recommended_reason") or "").strip()[:260]
+        except Exception as e:
+            log_event("one_click_fix quality review (%s) warning: %s" % (slug, e))
+            summary = "Code audit completed (model prose review skipped: %s)." % str(e)[:120]
+
+    flagged_n = len(audit["flagged_chapters"])
+    gl_hits = audit["glossary_hits"]
+    if verdict == "ready" and (flagged_n > 0 or gl_hits > 0):
+        verdict = "targeted_fix"
+        if flagged_n > 0 and rec_action == "none":
+            rec_action = "repolish_flagged"
+            rec_reason = rec_reason or ("Re-polish the %d flagged chapter(s)." % flagged_n)
+        elif gl_hits > 0 and rec_action == "none":
+            rec_action = "apply_glossary"
+            rec_reason = rec_reason or ("Apply glossary to fix %d remaining name/term hits." % gl_hits)
+
+    audit_out = {k: v for k, v in audit.items() if k != "done_nums"}
+    res = {
+        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "verdict": verdict,
+        "score": score,
+        "summary": summary,
+        "issues": issues,
+        "recommended_action": rec_action,
+        "recommended_mode": rec_mode,
+        "recommended_mode_label": _scan_mode_label(prompts, rec_mode) if rec_mode else "",
+        "recommended_reason": rec_reason,
+        "sampled_chapters": sample_nums[:4],
+        "audit": audit_out,
+    }
+    write_json(_qc_path(slug), res)
+    return res
+
+
+def _one_click_fix_worker(slug):
+    prompts = load_prompts()
+    try:
+        proj = load_project(slug)
+        settings = dict(default_settings())
+        settings.update(proj.get("settings") or {})
+        book_title = proj.get("title", "")
+
+        # Step 1/5: Clean Glossary
+        _ocf_set(step=1, stage="clean_glossary", message="Step 1/5: Cleaning glossary...")
+        clean_res = clean_glossary(slug)
+        if _OCF_STOP.is_set():
+            _ocf_set(running=False, state="stopped", message="Stopped after Step 1/5 (Clean Glossary).")
+            return
+
+        # Step 2/5: Apply Glossary to Chapters
+        _ocf_set(step=2, stage="apply_glossary", message="Step 2/5: Applying glossary fixes to polished chapters...")
+        prev = preview_glossary_apply(slug)
+        rules = prev.get("rules") or []
+        apply_res = {"replaced": 0, "chapters_updated": 0, "titles_updated": 0, "synopsis_updated": False}
+        if rules and int(prev.get("total_hits") or 0) > 0:
+            apply_res = apply_glossary_to_chapters(slug, rules)
+        if _OCF_STOP.is_set():
+            _ocf_set(running=False, state="stopped", message="Stopped after Step 2/5 (Apply Glossary).")
+            return
+
+        # Step 3/5: Regenerate Duplicate / Bad Chapter Titles
+        proj = load_project(slug)
+        bad_titles = _target_regen_chapters(proj, "duplicates")
+        titles_fixed = 0
+        if bad_titles:
+            gl = load_glossary(slug)
+            by_num = {int(c["num"]): c for c in (proj.get("chapters") or [])}
+            recent = []
+            for idx, num in enumerate(bad_titles, 1):
+                if _OCF_STOP.is_set():
+                    _ocf_set(running=False, state="stopped", message="Stopped during Step 3/5 (%d titles fixed)." % titles_fixed)
+                    return
+                _ocf_set(step=3, stage="regen_titles",
+                         message="Step 3/5: Fixing duplicate/missing titles (%d / %d)..." % (idx, len(bad_titles)))
+                p = pol_path(slug, num)
+                pol_text = read_text(p) if p.is_file() else ""
+                if not pol_text.strip():
+                    continue
+                raw_title = (by_num.get(num) or {}).get("title") or ""
+                proj_cur = load_project(slug)
+                rec_list = _recent_polished_titles(proj_cur, num, 12)
+                for rt in recent[-12:]:
+                    if rt not in rec_list:
+                        rec_list.append(rt)
+                rec_list = rec_list[-12:]
+                ptitle = polish_title(
+                    settings, prompts, gl, raw_title, book_title, num,
+                    polished_text=pol_text, recent_titles=rec_list, force_from_text=True,
+                )
+                if ptitle:
+                    set_chapter(slug, num, polished_title=ptitle)
+                    recent.append(ptitle)
+                    titles_fixed += 1
+        else:
+            _ocf_set(step=3, stage="regen_titles", message="Step 3/5: Chapter titles look good (0 duplicates).")
+
+        if _OCF_STOP.is_set():
+            _ocf_set(running=False, state="stopped", message="Stopped after Step 3/5 (Titles).")
+            return
+
+        # Step 4/5: Quality Check
+        _ocf_set(step=4, stage="quality_check", message="Step 4/5: Running Quality Check on polished chapters...")
+        qc_res = _run_qc_core(slug, settings, prompts, book_title)
+        if _OCF_STOP.is_set():
+            _ocf_set(running=False, state="stopped", message="Stopped after Step 4/5 (Quality Check).")
+            return
+
+        # Step 5/5: Improve Weak / Flagged Chapters
+        flagged = list((qc_res.get("audit") or {}).get("flagged_chapters") or [])
+        improved = 0
+        improve_errors = 0
+        if flagged:
+            requeue_flagged_chapters(slug)
+            for idx, num in enumerate(flagged, 1):
+                if _OCF_STOP.is_set():
+                    _ocf_set(running=False, state="stopped",
+                             message="Stopped during Step 5/5 (%d / %d weak chapters improved)." % (improved, len(flagged)))
+                    return
+                _ocf_set(step=5, stage="improve_flagged",
+                         message="Step 5/5: Improving weak chapter %d (%d / %d)..." % (num, idx, len(flagged)))
+                set_chapter(slug, num, status="working", error="")
+                try:
+                    t0 = time.time()
+                    pol_text, ptitle, condensed = _polish_chapter(slug, num, settings, prompts, book_title)
+                    dt = round(time.time() - t0, 1)
+                    fields = {"status": "done", "error": "", "words_polished": words(pol_text),
+                              "time_sec": dt, "edited": False, "condensed": condensed or None}
+                    if ptitle:
+                        fields["polished_title"] = ptitle
+                    set_chapter(slug, num, **fields)
+                    improved += 1
+                except Exception as e:
+                    set_chapter(slug, num, status="error", error=str(e)[:300])
+                    log_event("one_click_fix chapter %d (%s) failed: %s" % (num, slug, str(e)[:300]))
+                    improve_errors += 1
+
+            # Refresh audit in quality_check.json to reflect improved chapters
+            final_audit = audit_polished_novel(slug)
+            qc_res["audit"] = {k: v for k, v in final_audit.items() if k != "done_nums"}
+            if qc_res.get("verdict") == "targeted_fix" and not final_audit["flagged_chapters"] and not final_audit["glossary_hits"]:
+                qc_res["verdict"] = "ready"
+                qc_res["recommended_action"] = "none"
+                qc_res["recommended_reason"] = ""
+            write_json(_qc_path(slug), qc_res)
+
+        # Build warm plain-English completion summary
+        cleaned_total = (int(clean_res.get("removed_characters") or 0) + int(clean_res.get("removed_aliases") or 0)
+                         + int(clean_res.get("merged_twins") or 0) + int(clean_res.get("removed_terms") or 0))
+        parts = []
+        if cleaned_total:
+            parts.append("cleaned %d glossary item%s" % (cleaned_total, "" if cleaned_total == 1 else "s"))
+        if apply_res.get("replaced"):
+            parts.append("applied %d name/term fix%s across %d chapter%s" % (
+                apply_res["replaced"], "" if apply_res["replaced"] == 1 else "es",
+                apply_res.get("chapters_updated") or 0, "" if (apply_res.get("chapters_updated") or 0) == 1 else "s"))
+        if titles_fixed:
+            parts.append("fixed %d duplicate/missing title%s" % (titles_fixed, "" if titles_fixed == 1 else "s"))
+        if improved:
+            parts.append("improved %d weak chapter%s" % (improved, "" if improved == 1 else "s"))
+        v = qc_res.get("verdict") or "ready"
+        v_label = "Ready to Read" if v == "ready" else ("Second Pass Recommended" if v == "second_pass" else "Targeted Fixes Suggested")
+        score_txt = (" (%s/10)" % qc_res["score"]) if qc_res.get("score") else ""
+        action_txt = (", ".join(parts) + ". ") if parts else "everything was already clean! "
+        summary_text = "All done! " + action_txt[0].upper() + action_txt[1:] + ("Quality Check: %s%s." % (v_label, score_txt))
+        if improve_errors:
+            summary_text += " (%d chapter(s) still failed and can be retried.)" % improve_errors
+
+        res = {
+            "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "clean": {
+                "removed_characters": int(clean_res.get("removed_characters") or 0),
+                "removed_aliases": int(clean_res.get("removed_aliases") or 0),
+                "merged_twins": int(clean_res.get("merged_twins") or 0),
+                "removed_terms": int(clean_res.get("removed_terms") or 0),
+                "total": cleaned_total,
+            },
+            "apply": {
+                "replaced": int(apply_res.get("replaced") or 0),
+                "chapters_updated": int(apply_res.get("chapters_updated") or 0),
+            },
+            "titles": {"checked": len(bad_titles), "fixed": titles_fixed},
+            "improved": {"flagged": len(flagged), "improved": improved, "errors": improve_errors},
+            "quality_check": {
+                "verdict": v,
+                "verdict_label": v_label,
+                "score": qc_res.get("score"),
+                "summary": qc_res.get("summary") or "",
+                "recommended_action": qc_res.get("recommended_action") or "none",
+                "recommended_mode": qc_res.get("recommended_mode") or "",
+            },
+            "summary_text": summary_text,
+        }
+        write_json(_ocf_path(slug), res)
+        log_event("one_click_fix finished (%s): %s" % (slug, summary_text))
+        _ocf_set(running=False, step=5, stage="done", state="done", message=summary_text, error="")
+    except Exception as e:
+        log_event("one_click_fix failed (%s): %s" % (slug, str(e)[:300]))
+        _ocf_set(running=False, stage="error", state="error", error=str(e)[:300], message="Fix & Check Novel failed")
+    finally:
+        # Reset any chapter left working if interrupted
+        try:
+            with _LOCK:
+                p = load_project(slug)
+                changed = False
+                for c in (p or {}).get("chapters", []) or []:
+                    if c.get("status") == "working":
+                        c["status"] = "pending"
+                        changed = True
+                if changed:
+                    save_project(slug, p)
+        except Exception:
+            pass

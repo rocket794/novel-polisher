@@ -134,6 +134,7 @@ def api_project(slug):
                     "scan": P.scan_status(slug),
                     "quality_check": P.quality_check_status(slug),
                     "regen_titles": P.regen_titles_status(slug),
+                    "one_click_fix": P.one_click_fix_status(slug),
                     "exports": P.list_exports(slug)})
 
 
@@ -238,6 +239,31 @@ def api_regen_titles_start(slug):
 def api_regen_titles_stop(slug):
     _proj_or_404(slug)
     return jsonify({"ok": True, "regen_titles": P.stop_regen_titles()})
+
+
+@app.get("/api/projects/<slug>/one-click-fix")
+def api_ocf_status(slug):
+    _proj_or_404(slug)
+    return jsonify(P.one_click_fix_status(slug))
+
+
+@app.post("/api/projects/<slug>/one-click-fix")
+def api_ocf_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    try:
+        st = P.start_one_click_fix(slug)
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "one_click_fix": st})
+
+
+@app.post("/api/projects/<slug>/one-click-fix/stop")
+def api_ocf_stop(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "one_click_fix": P.stop_one_click_fix()})
 
 
 @app.post("/api/projects/<slug>/start")

@@ -1,32 +1,28 @@
 {
-  "version": "1.5.4",
-  "tag": "v1.5.4",
+  "version": "1.5.5",
+  "tag": "v1.5.5",
   "released": "2026-12-19",
   "notes": [
-    "Chapter-matched glossary in prompts: polishing, title generation, and glossary extraction now prioritize every character (name, target, or alias) and term appearing in the current passage before padding with top main-cast entries, so returning characters in long novels never drop out of the prompt.",
-    "Pre-normalize safe spelling twins & terms before LLM: safe whole-word glossary replacements (excluding generic words) are applied in memory to each chunk before polishing so the model sees consistent canonical spellings right away (raw source files are never modified).",
-    "Cross-chapter continuity tail: Part 1 of Chapter N now receives the last 2-3 sentences of Chapter N-1's polished text as continuity context, keeping mid-conversation and mid-battle chapter breaks smooth.",
-    "One-speaker-per-paragraph dialogue formatting: added a prompt rule for Full MTL / Light Polish plus a conservative post-pass that splits clear back-to-back distinct-speaker quotes onto separate paragraphs for clearer reading and TTS.",
-    "Regenerate Titles utility: fix duplicate, missing, or all chapter titles directly from existing polished chapter text without re-polishing any prose (available in the top bar and inside Quality Check when duplicate titles are found)."
+    "1-click 'Fix & Check Novel' button in the top bar: runs all 5 cleanup and quality steps automatically with live step-by-step progress and a Stop button — (1) Clean Glossary (with automatic backup), (2) Apply safe glossary name/term fixes to polished chapters (with Undo backup), (3) Regenerate any duplicate or missing chapter titles from polished text, (4) Run post-polish Quality Check, and (5) Automatically re-polish any weak or flagged chapters, finishing with a plain-English summary."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72903254,
-        "sha256": "37846838be0674dfacf25d0aea7af8f4f1da6b8e839acd3c0f325b1b0058a087"
+        "size": 72834515,
+        "sha256": "36665d4bb54178bc7a02f3ea2368dee416dd89eb595c350705b18a394651a351"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32443520,
-        "sha256": "14a2e97b68ed546cf8f6cb2237a5f8056236f791e178b655d20212b425b591f2"
+        "size": 32378296,
+        "sha256": "e9a77cd41b85d291196187ceaf0ec31095ef59105c473103003899908aa72a29"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10811637,
-      "sha256": "5b31e8261e9e3dcd1753584aeed156e2beb07e63e488d19b235ba4169035415b"
+      "size": 10811899,
+      "sha256": "5af46b5d686a61c0ecfb19a0a3e31751bf7c066cacfaf23000adb795b1db277e"
     }
   }
 }

@@ -225,6 +225,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <label title="Sampling temperature for the rewrite (0 - 1.5). Left at the default, the selected mode's own temperature is used.">Temperature <input id="temperature" type="number" min="0" max="1.5" step="0.05" class="num"></label>
   <input id="custom" placeholder="Custom instructions (optional)">
   <button id="btnScan" class="primary" title="Scan the whole novel first: checks prose quality to recommend a preset and builds a clean character glossary with spelling twins (never overwrites your edits)">Scan Novel</button>
+  <button id="btnOCF" type="button" class="green" title="1-click: clean glossary, apply name fixes, fix duplicate titles, check quality, and re-polish weak chapters">Fix &amp; Check Novel</button>
   <button id="btnQC" type="button" title="Run a post-polish Quality Check on polished chapters (code audit + model prose review) to see if the novel is ready to read/listen, needs targeted fixes, or needs a second pass">Quality Check</button>
   <button id="btnRegenTitles" type="button" title="Regenerate duplicate, missing, or all chapter titles directly from your polished chapter text (never modifies chapter prose)">Regenerate Titles</button>
   <button id="btnStart" class="green">Start / Resume</button>
@@ -232,6 +233,7 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <div class="progress"><div class="track"><div class="fill" id="fill"></div></div><div id="status">Load or upload an EPUB to begin.</div></div>
 </div>
 <div id="banner"></div>
+<div id="ocfCard" class="scan-card"></div>
 <div id="scanCard" class="scan-card"></div>
 <div id="qcCard" class="scan-card"></div>
 <div id="regenCard" class="scan-card"></div>
@@ -474,7 +476,7 @@ function refresh(full) {
       var n = p.chapters.length;
       $("from").value = 1; $("to").value = n; $("exFrom").value = 1; $("exTo").value = n;
     }
-    renderList(); renderJob(p.job); renderScan(p.scan); renderQC(p.quality_check); renderRegen(p.regen_titles); renderExports(p.exports || []);
+    renderList(); renderJob(p.job); renderOCF(p.one_click_fix); renderScan(p.scan); renderQC(p.quality_check); renderRegen(p.regen_titles); renderExports(p.exports || []);
   }).catch(function (e) { banner(e.message); });
 }
 /* 1.3.10: "Failed" tab of the chapter list: only chapters with status error, with the error text and retry buttons */
@@ -566,11 +568,13 @@ function renderJob(j) {
   var scanRunning = !!(p && p.scan && p.scan.running);
   var qcRunning = !!(p && p.quality_check && p.quality_check.running);
   var regenRunning = !!(p && p.regen_titles && p.regen_titles.running);
-  var busy = !!running || scanRunning || qcRunning || regenRunning;
+  var ocfRunning = !!(p && p.one_click_fix && p.one_click_fix.running);
+  var busy = !!running || scanRunning || qcRunning || regenRunning || ocfRunning;
   if (p && p.settings && p.settings.polish_input === "polished") parts.push("Pass 2 mode (input: polished text)");
   $("status").textContent = parts.join(" · ");
   $("btnStart").disabled = busy || !p; $("btnStop").disabled = !running; $("btnRepolish").disabled = busy || !S.sel;
   if ($("btnScan")) $("btnScan").disabled = busy || !p;
+  if ($("btnOCF")) $("btnOCF").disabled = busy || !p || !done;
   if ($("btnQC")) $("btnQC").disabled = busy || !p || !done;
   if ($("btnRegenTitles")) $("btnRegenTitles").disabled = busy || !p || !done;
   if (running && !S.poll) S.poll = setInterval(function () { refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); }); }, 3000);
@@ -1216,6 +1220,80 @@ $("btnRegenTitles").onclick = function () {
   if (!S.slug) return;
   REGEN_UI.pickerOpen = !REGEN_UI.pickerOpen;
   renderRegen(S.proj && S.proj.regen_titles);
+};
+var OCF_UI = { poll: null, hiddenFor: {} };
+function renderOCF(st) {
+  var box = $("ocfCard");
+  if (!box) return;
+  if (!S.proj || !st) { box.className = "scan-card"; box.innerHTML = ""; return; }
+  var running = !!st.running;
+  var res = st.result || null;
+  if (running && !OCF_UI.poll) {
+    OCF_UI.poll = setInterval(function () {
+      if (!S.slug) return;
+      api("GET", "/api/projects/" + encodeURIComponent(S.slug) + "/one-click-fix").then(function (s2) {
+        if (S.proj) S.proj.one_click_fix = s2;
+        renderOCF(s2);
+        if (!s2.running) {
+          clearInterval(OCF_UI.poll); OCF_UI.poll = null;
+          refresh(false).then(function () {
+            if (S.sel && !S.dirty) showChapter(S.sel, true);
+            if (typeof loadGlossary === "function") loadGlossary();
+          });
+        }
+      }).catch(function () {});
+    }, 2000);
+  } else if (!running && OCF_UI.poll) {
+    clearInterval(OCF_UI.poll); OCF_UI.poll = null;
+  }
+  if (!running && !res && !st.error && !(st.slug === S.slug && st.state === "stopped")) {
+    box.className = "scan-card"; box.innerHTML = ""; return;
+  }
+  if (!running && OCF_UI.hiddenFor[S.slug] && !st.error) {
+    box.className = "scan-card"; box.innerHTML = ""; return;
+  }
+  box.className = "scan-card on";
+  if (running) {
+    box.innerHTML = "<div class='scan-row'><strong>Fix &amp; Check Novel</strong> " +
+      "<span class='scan-badge'>Step " + (st.step || 1) + " / " + (st.total_steps || 5) + "</span>" +
+      "<span>" + esc(st.message || "Working…") + "</span>" +
+      "<span style='flex:1'></span><button id='ocfStopBtn' class='danger'>Stop</button></div>";
+    var sb = $("ocfStopBtn");
+    if (sb) sb.onclick = function () { api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/one-click-fix/stop", {}).then(function (j) { renderOCF(j.one_click_fix); }); };
+    return;
+  }
+  if (st.error) {
+    box.innerHTML = "<div class='scan-row'><strong>Fix &amp; Check Novel failed:</strong> <span class='muted'>" + esc(st.error) + "</span><span style='flex:1'></span><button id='ocfHideBtn'>Hide</button></div>";
+    $("ocfHideBtn").onclick = function () { OCF_UI.hiddenFor[S.slug] = true; renderOCF(st); };
+    return;
+  }
+  if (st.slug === S.slug && st.state === "stopped" && st.message) {
+    box.innerHTML = "<div class='scan-row'><strong>Fix &amp; Check Novel:</strong> <span class='muted'>" + esc(st.message) + "</span><span style='flex:1'></span><button id='ocfHideBtn'>Hide</button></div>";
+    $("ocfHideBtn").onclick = function () { OCF_UI.hiddenFor[S.slug] = true; renderOCF(st); };
+    return;
+  }
+  var qc = (res && res.quality_check) || {};
+  var v = qc.verdict || "ready";
+  var vCls = v === "ready" ? "scan-badge" : "scan-badge warn";
+  box.innerHTML =
+    "<div class='scan-row'>" +
+      "<strong>Fix &amp; Check Novel Complete</strong>" +
+      "<span class='" + vCls + "'>" + esc(qc.verdict_label || "Done") + (qc.score ? (" · " + qc.score + "/10") : "") + "</span>" +
+      "<span style='flex:1'></span>" +
+      "<span class='muted' style='font-size:12px'>" + esc(res.finished_at || "") + "</span>" +
+      "<button id='ocfHideBtn'>Hide</button>" +
+    "</div>" +
+    "<div style='margin-top:6px'>" + esc(res.summary_text || "") + "</div>";
+  $("ocfHideBtn").onclick = function () { OCF_UI.hiddenFor[S.slug] = true; renderOCF(st); };
+}
+$("btnOCF").onclick = function () {
+  if (!S.slug) return;
+  if (!$("model").value) { banner("Choose an Ollama model first."); return; }
+  delete OCF_UI.hiddenFor[S.slug];
+  banner("");
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/one-click-fix", { settings: settingsFromUI() })
+    .then(function (j) { if (S.proj) S.proj.one_click_fix = j.one_click_fix; renderOCF(j.one_click_fix); renderJob(S.proj && S.proj.job); })
+    .catch(function (e) { banner(e.message); });
 };
 loadPresets().then(loadModels).then(function () { return loadProjects(); }).catch(function (e) { banner(e.message); });
 </script>

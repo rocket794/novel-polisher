@@ -131,6 +131,7 @@ def api_project(slug):
                     "synopsis": proj.get("synopsis", ""), "synopsis_polished": proj.get("synopsis_polished", ""),
                     "chapters": chs, "counts": counts, "job": P.job_status(slug),
                     "glossary_counts": {"characters": len(gl["characters"]), "terms": len(gl["terms"])},
+                    "scan": P.scan_status(slug),
                     "exports": P.list_exports(slug)})
 
 
@@ -138,6 +139,31 @@ def api_project(slug):
 def api_settings(slug):
     _proj_or_404(slug)
     return jsonify({"ok": True, "settings": P.update_settings(slug, request.get_json(silent=True) or {})})
+
+
+@app.get("/api/projects/<slug>/scan")
+def api_scan_status(slug):
+    _proj_or_404(slug)
+    return jsonify(P.scan_status(slug))
+
+
+@app.post("/api/projects/<slug>/scan")
+def api_scan_start(slug):
+    _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
+    if d.get("settings"):
+        P.update_settings(slug, d["settings"])
+    try:
+        st = P.start_scan(slug)
+    except (RuntimeError, ValueError) as e:
+        return err(e, 409)
+    return jsonify({"ok": True, "scan": st})
+
+
+@app.post("/api/projects/<slug>/scan/stop")
+def api_scan_stop(slug):
+    _proj_or_404(slug)
+    return jsonify({"ok": True, "scan": P.stop_scan()})
 
 
 @app.post("/api/projects/<slug>/start")

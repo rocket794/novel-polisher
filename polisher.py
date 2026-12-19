@@ -656,6 +656,269 @@ def _record_gender_change(e, gc, chapter):
 
 _LABEL_TAIL = re.compile(r"^(?:[A-Z]|\d+)$")
 
+# 1.5.0: strict code guardrails shared by Scan Novel and chapter-by-chapter auto-glossary
+_GROUP_FACTION_HEADS = frozenset({
+    "tribe", "tribes", "clan", "clans", "family", "families", "house", "houses", "dynasty",
+    "warriors", "soldiers", "army", "armies", "legion", "legions", "regiment", "battalion",
+    "brigade", "division", "corps", "empire", "kingdom", "duchy", "principality", "republic",
+    "federation", "nation", "state", "realm", "domain", "territory", "guild", "guilds",
+    "order", "sect", "sects", "school", "academy", "institute", "college", "squad", "squadron",
+    "team", "party", "band", "gang", "crew", "company", "troop", "troops", "knights", "guards",
+    "guardsmen", "militia", "mercenaries", "bandits", "raiders", "pirates", "assassins",
+    "hunters", "scouts", "mages", "wizards", "priests", "paladins", "monks", "disciples",
+    "elders", "nobles", "villagers", "citizens", "residents", "monsters", "beasts", "creatures",
+    "demons", "devils", "undead", "goblins", "orcs", "elves", "dwarves", "humans", "dragons",
+    "titans", "giants", "trolls", "wolves", "tigers", "lions", "eagles", "race", "races",
+    "species", "kind", "folk", "people", "peoples", "council", "alliance", "coalition",
+    "league", "union", "syndicate", "cartel", "brotherhood", "sisterhood", "fellowship",
+    "association", "society", "organization", "faction", "factions", "cult", "church",
+    "temple", "pavilion", "hall", "palace", "court", "committee", "assembly", "senate",
+    "parliament", "forces", "fleet", "navy", "cavalry", "infantry", "archers", "vanguard",
+    "garrison", "patrol", "unit", "units", "branch", "branches", "pack", "herd", "flock",
+    "swarm", "horde", "mob", "crowd", "village", "town", "city", "fortress", "citadel",
+    "castle", "tower", "forest", "woods", "mountain", "mountains", "valley", "river", "lake",
+    "sea", "ocean", "island", "desert", "plains", "swamp", "cave", "dungeon", "ruins",
+    "continent", "world",
+})
+
+_GROUP_OF_RE = re.compile(
+    r"^(?:order|guild|church|temple|kingdom|empire|council|alliance|clan|tribe|house|legion|"
+    r"army|sect|band|company|knights|warriors|guards|fellowship|brotherhood|sisterhood)\s+of\b",
+    re.I,
+)
+
+_GENERIC_ALIAS_WORDS = frozenset({
+    "his", "her", "your", "my", "our", "their", "the", "a", "an", "this", "that",
+    "highness", "majesty", "excellency", "lordship", "ladyship", "grace", "holiness", "eminence",
+    "big", "little", "old", "young", "elder", "eldest", "first", "second", "third", "fourth", "fifth",
+    "sis", "bro", "sister", "brother", "mother", "father", "mom", "mum", "dad", "uncle", "aunt", "auntie",
+    "grandpa", "grandma", "grandfather", "grandmother", "king", "queen", "prince", "princess",
+    "emperor", "empress", "lord", "lady", "duke", "duchess", "baron", "count", "earl", "sir",
+    "madam", "madame", "miss", "mister", "mr", "mrs", "ms", "dr", "master", "mistress",
+    "chief", "leader", "head", "boss", "captain", "commander", "general", "marshal", "officer",
+    "knight", "paladin", "warrior", "soldier", "guard", "scout", "hunter", "assassin", "thief",
+    "bandit", "priest", "priestess", "cleric", "bishop", "pope", "sage", "saint", "saintess",
+    "mage", "wizard", "witch", "sorcerer", "sorceress", "warlock", "shaman", "druid", "alchemist",
+    "healer", "doctor", "physician", "scholar", "teacher", "mentor", "disciple", "apprentice",
+    "student", "servant", "maid", "butler", "slave", "merchant", "blacksmith", "smith", "villager",
+    "peasant", "farmer", "citizen", "noble", "hero", "villain", "champion", "god", "goddess",
+    "deity", "angel", "spirit", "ghost", "demon", "devil", "fiend", "monster", "beast", "creature",
+    "man", "woman", "boy", "girl", "child", "kid", "person", "stranger", "guest", "enemy", "foe",
+    "rival", "ally", "friend", "companion", "partner", "spouse", "husband", "wife", "son", "daughter",
+    "heir", "successor", "patriarch", "matriarch", "chancellor", "minister", "advisor", "steward",
+    "warden", "keeper", "guardian", "protector", "ruler", "monarch", "sovereign", "overlord",
+    "senior", "junior", "fellow", "daoist", "immortal", "cultivator", "grandmaster", "archmage",
+    "archbishop", "high", "great", "grand", "royal", "imperial", "divine", "holy", "dark", "shadow",
+    "goblin", "goblins", "hobgoblin", "orc", "orcs", "elf", "elves", "dwarf", "dwarves",
+    "human", "humans", "dragon", "dragons", "slime", "kobold", "troll", "ogre", "giant", "giants",
+    "titan", "titans", "vampire", "werewolf", "wolf", "wolves", "fox", "cat", "dog", "bear",
+    "tiger", "lion", "eagle", "owl", "snake", "serpent", "spider", "bug", "insect", "undead",
+    "skeleton", "zombie", "lich", "imp", "fairy", "fae", "dryad", "nymph", "mermaid", "centaur",
+    "minotaur", "lizardman", "beastman", "beastkin", "demihuman", "ghoul", "wraith", "golem",
+    "gargoyle", "wyvern", "griffin", "phoenix", "unicorn",
+})
+
+_DIMINUTIVE_WORDS = frozenset({"ah", "a", "xiao", "lao", "er", "zi", "ge", "gege", "jie", "jiejie", "mei", "meimei", "di", "didi"})
+
+_PHONETIC_FIRST_GROUPS = (
+    frozenset("ckq"),
+    frozenset("lr"),
+    frozenset("fv"),
+    frozenset("jg"),
+    frozenset("sz"),
+    frozenset("pb"),
+    frozenset("td"),
+)
+
+
+def is_noop_term(source, target):
+    """1.5.0: True when a term maps to itself (case/spacing ignored), e.g. Goblin -> Goblin."""
+    s, t = _key(source), _key(target)
+    return bool(s) and bool(t) and s == t
+
+
+def is_group_or_faction_name(name):
+    """1.5.0: True when a name clearly names a collective group, tribe, species, faction or place."""
+    s = re.sub(r"['\u2019]s\b", "", str(name or "").strip())
+    if not s:
+        return False
+    if _GROUP_OF_RE.match(s):
+        return True
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]+", s)]
+    if not toks:
+        return False
+    if toks[-1] in _GROUP_FACTION_HEADS:
+        return True
+    return False
+
+
+def alias_problem(name, stats=None):
+    """1.5.0: Why a candidate cannot be stored as a character alias, or '' when valid.
+    Blocks standalone generic titles, honorifics, roles, species ('His Highness', 'Big Sis', 'Goblin', 'Elder')
+    and collective groups/factions while allowing titled proper names ('Lady Elizabeth', 'Miss Lin')."""
+    s = str(name or "").strip()
+    if not s:
+        return "empty"
+    why = auto_name_problem(s, stats)
+    if why:
+        return why
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", s))]
+    if toks and all(t in _GENERIC_ALIAS_WORDS or t in wordcheck.TITLE_WORDS for t in toks):
+        return "generic title/role/species"
+    return ""
+
+
+def _edit_distance(a, b):
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    prev = list(range(la + 1))
+    for j in range(1, lb + 1):
+        cur = [j] + [0] * la
+        bj = b[j - 1]
+        for i in range(1, la + 1):
+            cost = 0 if a[i - 1] == bj else 1
+            cur[i] = min(prev[i] + 1, cur[i - 1] + 1, prev[i - 1] + cost)
+        prev = cur
+    return prev[la]
+
+
+def _same_phonetic_first(a, b):
+    if not a or not b:
+        return False
+    if a[0] == b[0]:
+        return True
+    return any(a[0] in grp and b[0] in grp for grp in _PHONETIC_FIRST_GROUPS)
+
+
+def _phonetic_key(s):
+    """Lightweight transliteration-friendly consonant skeleton (ph->f, c/q->k, v->f, r->l, z->s, drop vowels)."""
+    w = re.sub(r"[^a-z]", "", str(s or "").lower())
+    if not w:
+        return ""
+    w = w.replace("ph", "f").replace("ck", "k").replace("ch", "k").replace("sh", "s").replace("th", "t")
+    w = w.replace("qu", "k").replace("q", "k").replace("c", "k").replace("v", "f").replace("r", "l")
+    w = w.replace("z", "s").replace("j", "g").replace("y", "i").replace("w", "u")
+    out = [w[0]]
+    for ch in w[1:]:
+        if ch in "aeiouh":
+            continue
+        if ch != out[-1]:
+            out.append(ch)
+    return "".join(out)
+
+
+def _core_name_tokens(name):
+    """Proper-name tokens with titles/honorifics/diminutive markers stripped."""
+    s = re.sub(r"['\u2019](?:s|er)\b", "", str(name or "").strip())
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]+", s)]
+    core = [t for t in toks if t not in _GENERIC_ALIAS_WORDS and t not in wordcheck.TITLE_WORDS and t not in _DIMINUTIVE_WORDS]
+    return core
+
+
+def is_spelling_twin(a, b):
+    """1.5.0: True when two name strings look like spelling or transliteration twins of the same name
+    (e.g. Felemon/Felomon, Stephen/Steven/Steve, Hercules/Heracles, Gegard/Gegado, Kain/Cain, Luen/Ruen,
+    Gilbert/Gilberts, Joan/Jeanne, Glutton/Gluttony, Gobu Tian/Goblin Tian)."""
+    la = name_letters(a)
+    lb = name_letters(b)
+    if not la or not lb:
+        return False
+    if la == lb:
+        return True
+    # Compare core (title-stripped) tokens when multi-word
+    ca_toks = _core_name_tokens(a)
+    cb_toks = _core_name_tokens(b)
+    if ca_toks and cb_toks:
+        # Multi-word names sharing a proper token where the remaining tokens share a prefix/twin (Gobu Tian / Goblin Tian)
+        if len(ca_toks) >= 2 and len(cb_toks) >= 2 and (set(ca_toks) & set(cb_toks)):
+            ra = "".join(t for t in ca_toks if t not in cb_toks)
+            rb = "".join(t for t in cb_toks if t not in ca_toks)
+            if not ra or not rb:
+                return True
+            if ra[:3] == rb[:3] and len(ra[:3]) >= 3:
+                return True
+            if is_spelling_twin(ra, rb):
+                return True
+        a_str = "".join(ca_toks)
+        b_str = "".join(cb_toks)
+    else:
+        a_str, b_str = la, lb
+    if not a_str or not b_str:
+        return False
+    if a_str == b_str:
+        return True
+    min_len = min(len(a_str), len(b_str))
+    max_len = max(len(a_str), len(b_str))
+    if min_len < 4:
+        return False
+    if not _same_phonetic_first(a_str, b_str):
+        return False
+    dist = _edit_distance(a_str, b_str)
+    sim = 1.0 - (dist / float(max_len))
+    # Direct edit-distance twin (Felemon/Felomon, Hercules/Heracles, Gilbert/Gilberts, Glutton/Gluttony, Steven/Steve)
+    if min_len >= 5 and dist <= 2 and sim >= 0.72:
+        return True
+    # Strong shared prefix + close edit distance (Gegard/Gegado)
+    pref = 0
+    for x, y in zip(a_str, b_str):
+        if x == y:
+            pref += 1
+        else:
+            break
+    if min_len >= 5 and pref >= 4 and dist <= 2:
+        return True
+    # Phonetic consonant-skeleton match (Kain/Cain, Luen/Ruen, Stephen/Steven, Joan/Jeanne)
+    pa, pb = _phonetic_key(a_str), _phonetic_key(b_str)
+    if len(pa) >= 2 and pa == pb and dist <= max(2, min_len - 1) and dist <= 3:
+        return True
+    return False
+
+
+def can_verify_alias(alias_name, target_entry):
+    """1.5.0: Deterministic verification before attaching alias_name to target_entry automatically.
+    Allows:
+      - spelling/transliteration twin similarity (is_spelling_twin), OR
+      - explicit shared core-name token / title-form / diminutive overlap (e.g. Lin / Ah Lin / Miss Lin / Lin Tian).
+    Blocks unverified cross-name merges like Dennis -> Lin Tian, Maya -> Lia, Lady Elizabeth -> One-Eyed Owl."""
+    if not isinstance(target_entry, dict):
+        return False
+    refs = [target_entry.get("name"), target_entry.get("target")]
+    refs = [str(r or "").strip() for r in refs if str(r or "").strip()]
+    if not refs:
+        return False
+    a_core = _core_name_tokens(alias_name)
+    for ref in refs:
+        if is_spelling_twin(alias_name, ref):
+            return True
+        r_core = _core_name_tokens(ref)
+        if not a_core or not r_core:
+            continue
+        # Shared proper-name token (e.g. "Miss Lin" / "Ah Lin" / "Lin'er" / "Lin" -> "Lin Tian")
+        shared = [t for t in a_core if len(t) >= 2 and t in r_core]
+        if shared:
+            # Make sure we don't merge two multi-word names that only share a common word while having unrelated surnames/given names
+            # If alias has 1 core token (e.g. "Miss Lin" -> ["lin"]) and target has ["lin", "tian"], that's a verified short/title form.
+            if len(a_core) == 1 or len(r_core) == 1 or len(shared) >= min(len(a_core), len(r_core)):
+                return True
+            # Multi-word overlap with remaining token being a twin/prefix (Gobu Tian / Goblin Tian)
+            rem_a = "".join(t for t in a_core if t not in shared)
+            rem_r = "".join(t for t in r_core if t not in shared)
+            if rem_a and rem_r and (rem_a[:3] == rem_r[:3] or is_spelling_twin(rem_a, rem_r)):
+                return True
+        # Single core token twin against any single token of target (e.g. "Steve" -> "Stephen Miller")
+        if len(a_core) == 1:
+            for rt in r_core:
+                if is_spelling_twin(a_core[0], rt):
+                    return True
+    return False
+
 
 def auto_name_problem(name, stats=None):
     """Why an automatically found character name is not a real name, or "" when it looks like one.
@@ -675,8 +938,10 @@ def auto_name_problem(name, stats=None):
         return "starts with 'The'"
     if len(toks) >= 2 and _LABEL_TAIL.match(toks[-1]):
         return "label (role + letter/number)"
+    if is_group_or_faction_name(n):
+        return "group/faction/species"
     words_ = [t for t in toks if not t.isdigit()]
-    if words_ and all(t.lower() in wordcheck.TITLE_WORDS or wordcheck.is_ordinary_word(t, stats) for t in words_):
+    if words_ and all(t.lower() in wordcheck.TITLE_WORDS or t.lower() in _GENERIC_ALIAS_WORDS or wordcheck.is_ordinary_word(t, stats) for t in words_):
         return "only titles / ordinary words"
     return ""
 
@@ -703,13 +968,16 @@ def merge_glossary(gl, found, chapter_num, text=None):
     attached = []
 
     def _attach(e, a):
-        """1.4.3: add a as an alias of e when no entry has that name or alias yet. True when added."""
+        """1.5.0: add a as an alias of e only when it passes all code guardrails: not a generic title/role/species,
+        not a group/faction, no gender-title conflict, not already taken, and verified as a spelling twin or
+        shared-name/title form of e."""
         a = re.sub(r"\s+", " ", str(a or "")).strip()
         if not a or len(a) > 60 or _key(a) in by_name or title_conflict(a, e):
             return False
-        why_a = auto_name_problem(a)
-        if why_a and not why_a.startswith("only titles"):
-            return False          # a label or "The ..." description is not another name (a title form is fine)
+        if alias_problem(a, stats):
+            return False
+        if not can_verify_alias(a, e):
+            return False
         al = alias_list(e.get("aliases") or [], e.get("name"))
         if len(al) >= MAX_ALIASES:
             return False
@@ -773,7 +1041,10 @@ def merge_glossary(gl, found, chapter_num, text=None):
         if k in by_src:
             by_src[k]["seen"] = int(by_src[k].get("seen", 1) or 1) + 1
             continue
-        e = {"source": src, "target": str(t.get("target") or "").strip()[:120], "notes": str(t.get("notes") or "").strip()[:200],
+        tgt = str(t.get("target") or "").strip()[:120]
+        if is_noop_term(src, tgt):
+            continue
+        e = {"source": src, "target": tgt, "notes": str(t.get("notes") or "").strip()[:200],
              "auto": True, "first_ch": chapter_num, "seen": 1}
         if term_renames_character(e, names):
             renamed.append("%s -> %s" % (src, e["target"]))   # a character name is not a term; not added
@@ -848,7 +1119,7 @@ def load_glossary(slug):
     if not isinstance(gl, dict):
         gl = empty_glossary()
     gl.setdefault("characters", [])
-    gl.setdefault("terms", [])
+    gl["terms"] = [t for t in (gl.get("terms") or []) if isinstance(t, dict) and not is_noop_term(t.get("source"), t.get("target"))]
     return gl
 
 
@@ -879,6 +1150,8 @@ def save_glossary(slug, gl, machine=False):
             clean["characters"].append(e)
     for t in gl.get("terms", []) or []:
         if isinstance(t, dict) and str(t.get("source") or "").strip():
+            if is_noop_term(t.get("source"), t.get("target")):
+                continue
             clean["terms"].append({k: t.get(k) for k in ("source", "target", "notes", "auto", "first_ch", "seen") if t.get(k) not in (None, "")})
     write_json(pdir(slug) / "glossary.json", clean)
     return clean
@@ -1152,8 +1425,11 @@ def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part,
             pass
     where = "chapter %s%s" % (chapter_num if chapter_num is not None else "?",
                              (" part %d/%d" % (part, parts)) if parts > 1 else "")
-    best = None          # 1.4.6: longest finished (done_reason "stop"), non-empty reply rejected only as too short
-    only_short = True    # 1.4.6: every failed attempt was a finished reply that was only too short
+    # 1.5.0: track best_short (longest finished reply >= floor passing condensed_ok) and best_attempt independently
+    # of timeouts or errors on other tries, so a timeout on try 1 never discards a valid condensed reply on try 2.
+    best_short = None
+    best_short_rejected = None
+    best_attempt = None  # (ow, ratio, reason, verdict, err_msg)
     floor = min(lo, CONDENSED_MIN_RATIO)
     for attempt in range(tries):
         temp = base_temp + 0.1 * attempt
@@ -1161,7 +1437,8 @@ def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part,
             out, reason = ollama_chat(settings, system, user, temperature=min(temp, 1.0))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             last_err = "ollama: %s" % e
-            only_short = False
+            if best_attempt is None:
+                best_attempt = (0, 0.0, "error", "ollama error", last_err)
             log_event("polish attempt %d/%d %s: ollama error: %s" % (attempt + 1, tries, where, e))
             time.sleep(2 + 3 * attempt)
             continue
@@ -1172,33 +1449,39 @@ def polish_passage(settings, prompts, gl, book_title, chapter_title, text, part,
         if not out:
             last_err = "empty reply"
             verdict = "empty"
-            only_short = False
         elif reason == "length":
             last_err = "reply cut off (context too small?)"
             verdict = "cut off"
-            only_short = False
         elif src_w >= 40 and ow < src_w * lo:
             last_err = "reply too short (%d of %d words)" % (ow, src_w)
             verdict = "too short"
-            if reason == "stop" and (best is None or ow > best[1]):
-                best = (out, ow, ratio)
+            if reason == "stop" and ratio >= floor:
+                if condensed_ok(text, out):
+                    if best_short is None or ow > best_short[1]:
+                        best_short = (out, ow, ratio)
+                elif best_short_rejected is None or ow > best_short_rejected[1]:
+                    best_short_rejected = (out, ow, ratio)
         elif src_w >= 40 and ow > src_w * hi:
             last_err = "reply too long (%d of %d words)" % (ow, src_w)
             verdict = "too long"
-            only_short = False
+        if best_attempt is None or ow > best_attempt[0]:
+            best_attempt = (ow, ratio, reason or "?", verdict, last_err)
         log_event("polish attempt %d/%d %s: %d of %d words, ratio %.2f, done_reason %s, %s"
                   % (attempt + 1, tries, where, ow, src_w, ratio, reason or "?", verdict))
         if verdict == "ok":
             return out
-    if only_short and best is not None and best[2] >= floor:
-        if condensed_ok(text, best[0]):
-            log_event("accepted condensed reply (%s: %d of %d words, ratio %.2f, below %.2f but at least %.2f)"
-                      % (where, best[1], src_w, best[2], lo, floor))
-            if condensed_out is not None:
-                condensed_out.append({"words": best[1], "source_words": src_w, "ratio": round(best[2], 2)})
-            return best[0]
+    if best_short is not None:
+        log_event("accepted condensed reply (%s: %d of %d words, ratio %.2f, below %.2f but at least %.2f)"
+                  % (where, best_short[1], src_w, best_short[2], lo, floor))
+        if condensed_out is not None:
+            condensed_out.append({"words": best_short[1], "source_words": src_w, "ratio": round(best_short[2], 2)})
+        return best_short[0]
+    if best_short_rejected is not None:
         log_event("condensed reply not accepted (%s: %d of %d words, ratio %.2f): ending looks cut off or it is a "
-                  "refusal or summary" % (where, best[1], src_w, best[2]))
+                  "refusal or summary" % (where, best_short_rejected[1], src_w, best_short_rejected[2]))
+    if best_attempt is not None and best_attempt[0] > 0 and best_attempt[4] != last_err:
+        raise RuntimeError("%s (best attempt: %d of %d words, ratio %.2f, done_reason %s, %s)"
+                           % (last_err, best_attempt[0], src_w, best_attempt[1], best_attempt[2], best_attempt[3]))
     raise RuntimeError(last_err)
 
 
@@ -1217,25 +1500,88 @@ def strip_book_title(title, book_title):
     return t.strip(" :-\u2013\u2014")
 
 
-def polish_title(settings, prompts, gl, raw_title, book_title="", chapter_num=None):
+def _title_excerpt(text):
+    """1.5.0: compact excerpt of polished chapter text for generating a chapter title."""
+    t = (text or "").replace(epub_io.SCENE_BREAK, "\n\n").strip()
+    if len(t) <= 4000:
+        return t
+    mid = len(t) // 2
+    return t[:1800].rstrip() + "\n[...]\n" + t[max(0, mid - 450):mid + 450].strip() + "\n[...]\n" + t[-900:].lstrip()
+
+
+def _recent_polished_titles(proj, num, limit=12):
+    """1.5.0: up to limit recent polished chapter titles before chapter num (for anti-repetition)."""
+    out = []
+    for c in proj.get("chapters", []) or []:
+        cnum = int(c.get("num") or 0)
+        if cnum >= int(num):
+            continue
+        t = epub_io.bare_title(c.get("polished_title") or "")
+        if t:
+            out.append(t)
+    return out[-limit:]
+
+
+def _clean_generated_title(out, book_title="", recent_titles=None):
+    line = ""
+    for ln in (out or "").splitlines():
+        s = ln.strip().strip("\"'\u201c\u201d\u2018\u2019*# ")
+        if s:
+            line = s
+            break
+    if not line:
+        return ""
+    line = strip_book_title(epub_io.bare_title(line), book_title)
+    line = epub_io.bare_title(strip_book_title(line, book_title))
+    line = line.strip().strip("\"'\u201c\u201d\u2018\u2019*# ").rstrip(".!?;:-\u2013\u2014 ")
+    if not line or len(line) > 100:
+        return ""
+    if book_title and _key(line) == _key(book_title):
+        return ""
+    if recent_titles and any(_key(line) == _key(rt) for rt in recent_titles):
+        return ""
+    return line
+
+
+def polish_title(settings, prompts, gl, raw_title, book_title="", chapter_num=None, polished_text="", recent_titles=None):
     raw = strip_book_title(raw_title, book_title)
     bare = strip_book_title(epub_io.bare_title(raw), book_title)
-    if not bare:
-        bare = epub_io.bare_title(raw) or raw
-    if not bare:
-        return ""
-    sec = prompts.get("title", {})
     c = _ctx(settings, gl, prompts, chapter_num)
     c["glossary_block"] = _gblock(prompts.get("polish", {}), c)
+    if bare:
+        sec = prompts.get("title", {})
+        try:
+            out, _r = ollama_chat(settings, fill(sec.get("system", ""), c),
+                                  fill(sec.get("user", "{title}"), {"title": bare, "book_title": book_title or ""}), temperature=0.2)
+        except Exception:
+            return bare
+        out = (out.strip().split("\n") or [""])[0].strip().strip("\"'\u201c\u201d*# ")
+        out = strip_book_title(epub_io.bare_title(out), book_title)
+        out = epub_io.bare_title(strip_book_title(out, book_title))
+        return out if 0 < len(out) <= 150 else bare
+    # 1.5.0: number-only chapter (e.g. "Chapter 41") -> generate a short title from the polished chapter content
+    if not (polished_text or "").strip():
+        return ""
+    sec = prompts.get("title_from_text", {})
+    if not sec:
+        return ""
+    rec = [str(r).strip() for r in (recent_titles or []) if str(r).strip()][-12:]
+    rec_block = "\n".join("- " + r for r in rec) if rec else "(none yet)"
     try:
-        out, _r = ollama_chat(settings, fill(sec.get("system", ""), c),
-                              fill(sec.get("user", "{title}"), {"title": bare, "book_title": book_title or ""}), temperature=0.2)
+        out, _r = ollama_chat(
+            settings,
+            fill(sec.get("system", ""), c),
+            fill(sec.get("user", "{text}"), {
+                "book_title": book_title or "",
+                "chapter_num": str(chapter_num or ""),
+                "recent_titles": rec_block,
+                "text": _title_excerpt(polished_text),
+            }),
+            temperature=0.35,
+        )
     except Exception:
-        return bare
-    out = (out.strip().split("\n") or [""])[0].strip().strip("\"'\u201c\u201d*# ")
-    out = strip_book_title(epub_io.bare_title(out), book_title)
-    out = epub_io.bare_title(strip_book_title(out, book_title))
-    return out if 0 < len(out) <= 150 else bare
+        return ""
+    return _clean_generated_title(out, book_title, rec)
 
 
 GLOSSARY_ALIAS_RULE = (
@@ -1426,7 +1772,8 @@ def _polish_chapter(slug, num, settings, prompts, book_title):
     ptitle = ""
     if settings.get("polish_titles"):
         _set(current_part="title")
-        ptitle = polish_title(settings, prompts, gl, raw_title, book_title, num)
+        ptitle = polish_title(settings, prompts, gl, raw_title, book_title, num,
+                              polished_text=text, recent_titles=_recent_polished_titles(proj, num, 12))
     write_text(pol_path(slug, num), text)
     return text, ptitle, condensed
 
@@ -1567,3 +1914,363 @@ def list_exports(slug):
             st = f.stat()
             out.append({"name": f.name, "size": st.st_size, "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
     return sorted(out, key=lambda x: x["name"])
+
+
+# ---------------------------------------------------------------- 1.5.0: Whole-book "Scan Novel" pass
+SCAN_JOB = {"running": False, "slug": None, "stage": "idle", "stage_label": "", "progress": "", "error": ""}
+_SCAN_STOP = threading.Event()
+_SCAN_THREAD = None
+_SCAN_VALID_MODES = ("full_mtl", "light_polish", "tts_clean", "none")
+_SCAN_NAME_RE = re.compile(r"\b[A-Z][a-zA-Z'\u2019-]{1,24}(?:\s+(?:of\s+)?[A-Z][a-zA-Z'\u2019-]{1,24}){0,2}\b")
+
+
+def _scan_busy():
+    with _LOCK:
+        return "a novel scan is running" if SCAN_JOB.get("running") else ""
+
+
+BUSY_CHECKS.append(_scan_busy)
+
+
+def _scan_path(slug):
+    return pdir(slug) / "scan.json"
+
+
+def scan_result(slug):
+    d = read_json(_scan_path(slug), None)
+    return d if isinstance(d, dict) else None
+
+
+def scan_status(slug=None):
+    with _LOCK:
+        j = dict(SCAN_JOB)
+    if slug and j.get("running") and j.get("slug") != slug:
+        j["other_running"] = True
+        j["other_slug"] = j.get("slug")
+        j["running"] = False
+    if slug:
+        j["result"] = scan_result(slug)
+    return j
+
+
+def _scan_set(**kw):
+    with _LOCK:
+        SCAN_JOB.update(kw)
+
+
+def _excerpt_words(text, max_words=750):
+    t = (text or "").replace(epub_io.SCENE_BREAK, "\n\n").strip()
+    ws = t.split()
+    if len(ws) <= max_words:
+        return t
+    return " ".join(ws[:max_words])
+
+
+def _is_mid_sentence(text, start):
+    i = start - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    if i < 0:
+        return False
+    ch = text[i]
+    if ch in "\n\r.!?:;\u201c\u201d\"\u2018'\u2026\u3002\uff01\uff1f":
+        return False
+    return True
+
+
+def scan_book_candidates(slug):
+    """Step A (deterministic code pass): scan every source chapter for proper-name candidates,
+    frequencies, twin clusters, and early/middle/late excerpts for quality assessment."""
+    proj = load_project(slug)
+    chs = proj.get("chapters", []) or []
+    total_ch = len(chs)
+    if not total_ch:
+        return {"candidates": [], "clusters": [], "excerpts": [], "total_chapters": 0}
+
+    # First pass: collect raw capitalized candidates + build whole-book WordStats
+    raw_counts = {}      # key -> {"display": best_str, "count": int, "mid": int, "first_ch": int, "chs": set, "ctx": str}
+    all_words = set()
+    ch_texts = {}
+    for ch in chs:
+        num = int(ch.get("num") or 0)
+        txt = read_text(src_path(slug, num))
+        ch_texts[num] = txt
+        for m in _SCAN_NAME_RE.finditer(txt):
+            cand = re.sub(r"\s+", " ", m.group(0)).strip()
+            k = _key(cand)
+            if not k or len(cand) > 50:
+                continue
+            mid = _is_mid_sentence(txt, m.start())
+            rec = raw_counts.get(k)
+            if rec is None:
+                s0 = max(0, m.start() - 55)
+                s1 = min(len(txt), m.end() + 65)
+                ctx = re.sub(r"\s+", " ", txt[s0:s1]).strip()
+                raw_counts[k] = {"display": cand, "count": 1, "mid": 1 if mid else 0, "first_ch": num, "chs": {num}, "ctx": ctx}
+                for w in re.findall(r"[A-Za-z]+", cand):
+                    all_words.add(w)
+            else:
+                rec["count"] += 1
+                if mid:
+                    rec["mid"] += 1
+                rec["chs"].add(num)
+                if num < rec["first_ch"]:
+                    rec["first_ch"] = num
+
+    stats = wordcheck.WordStats(list(all_words))
+    for num, txt in ch_texts.items():
+        stats.add(txt)
+
+    min_mid = 1 if total_ch <= 5 else 2
+    min_cnt = 2 if total_ch <= 5 else 3
+    filtered = []
+    for k, rec in raw_counts.items():
+        name = rec["display"]
+        if rec["count"] < min_cnt and rec["mid"] < min_mid:
+            continue
+        if rec["mid"] < min_mid and len(rec["chs"]) < 2:
+            continue
+        if auto_name_problem(name, stats):
+            continue
+        filtered.append({
+            "name": name,
+            "count": rec["count"],
+            "mid": rec["mid"],
+            "chapters": len(rec["chs"]),
+            "first_ch": rec["first_ch"],
+            "ctx": rec["ctx"][:140],
+        })
+    filtered.sort(key=lambda x: (-x["chapters"], -x["count"], x["first_ch"]))
+    top = filtered[:120]
+
+    # Cluster spelling/transliteration twins among top candidates
+    used = set()
+    clusters = []
+    for i, item in enumerate(top):
+        if i in used:
+            continue
+        used.add(i)
+        grp = [item]
+        for j in range(i + 1, len(top)):
+            if j in used:
+                continue
+            other = top[j]
+            if not title_conflict(item["name"], {"name": other["name"]}) and is_spelling_twin(item["name"], other["name"]):
+                grp.append(other)
+                used.add(j)
+        clusters.append(grp)
+
+    # Pick early (~10%), middle (~50%), and late (~85%) excerpts
+    idxs = sorted({
+        max(0, min(total_ch - 1, int(round((total_ch - 1) * 0.10)))),
+        max(0, min(total_ch - 1, int(round((total_ch - 1) * 0.50)))),
+        max(0, min(total_ch - 1, int(round((total_ch - 1) * 0.85)))),
+    })
+    excerpts = []
+    for idx in idxs:
+        num = int(chs[idx].get("num") or (idx + 1))
+        excerpts.append({"chapter": num, "text": _excerpt_words(ch_texts.get(num, ""), 750)})
+    while len(excerpts) < 3 and excerpts:
+        excerpts.append(excerpts[-1])
+
+    return {"candidates": top, "clusters": clusters, "excerpts": excerpts, "total_chapters": total_ch, "stats": stats}
+
+
+def start_scan(slug):
+    global _SCAN_THREAD
+    with _LOCK:
+        if JOB.get("running"):
+            raise RuntimeError("a polish job is running; stop it before scanning")
+        for chk in BUSY_CHECKS:
+            try:
+                why = chk()
+            except Exception:
+                why = ""
+            if why:
+                raise RuntimeError(why)
+        load_project(slug)
+        _SCAN_STOP.clear()
+        SCAN_JOB.update({
+            "running": True,
+            "slug": slug,
+            "stage": "code_scan",
+            "stage_label": "Scanning chapters for names & spelling twins...",
+            "progress": "Step 1/3: code scan",
+            "error": "",
+        })
+        _SCAN_THREAD = threading.Thread(target=_scan_worker, args=(slug,), daemon=True)
+        _SCAN_THREAD.start()
+    return scan_status(slug)
+
+
+def stop_scan():
+    with _LOCK:
+        if SCAN_JOB.get("running"):
+            _SCAN_STOP.set()
+            SCAN_JOB["stage_label"] = "Stopping scan..."
+    return scan_status()
+
+
+def _scan_mode_label(prompts, mode):
+    if mode == "none":
+        return "No polish needed (Listen-ready)"
+    m = (prompts.get("modes") or {}).get(mode)
+    return m.get("label", mode) if isinstance(m, dict) else mode
+
+
+def _scan_worker(slug):
+    prompts = load_prompts()
+    try:
+        proj = load_project(slug)
+        settings = dict(default_settings())
+        settings.update(proj.get("settings") or {})
+        book_title = proj.get("title", "")
+
+        # Step A: Deterministic code pass
+        _scan_set(stage="code_scan", stage_label="Scanning all chapters for names & spelling twins...", progress="Step 1/3: code scan")
+        data = scan_book_candidates(slug)
+        if _SCAN_STOP.is_set():
+            _scan_set(running=False, stage="stopped", stage_label="Scan stopped", progress="")
+            return
+
+        # Step B1: Text-quality & preset recommender (1 Ollama call)
+        _scan_set(stage="quality_check", stage_label="Checking prose & translation quality...", progress="Step 2/3: quality check")
+        quality_res = {
+            "recommended_mode": "full_mtl",
+            "recommended_label": _scan_mode_label(prompts, "full_mtl"),
+            "quality": "rough_mtl",
+            "reason": "Default recommendation (quality check skipped).",
+            "issues": [],
+        }
+        qsec = prompts.get("scan_quality", {})
+        ex = data.get("excerpts") or []
+        if qsec and ex:
+            vals = {
+                "book_title": book_title,
+                "early_ch": str(ex[0]["chapter"]),
+                "early_text": ex[0]["text"],
+                "mid_ch": str(ex[1]["chapter"]) if len(ex) > 1 else str(ex[0]["chapter"]),
+                "mid_text": ex[1]["text"] if len(ex) > 1 else ex[0]["text"],
+                "late_ch": str(ex[2]["chapter"]) if len(ex) > 2 else str(ex[-1]["chapter"]),
+                "late_text": ex[2]["text"] if len(ex) > 2 else ex[-1]["text"],
+            }
+            try:
+                raw_q, _r = ollama_chat(settings, qsec.get("system", ""), fill(qsec.get("user", ""), vals), fmt="json", temperature=0.1)
+                parsed_q = _parse_json_obj(raw_q) or {}
+                rec_mode = str(parsed_q.get("recommended_mode") or "").strip().lower()
+                if rec_mode not in _SCAN_VALID_MODES:
+                    rec_mode = "full_mtl"
+                issues = [str(x).strip()[:60] for x in (parsed_q.get("issues") or []) if str(x).strip()][:5]
+                reason = str(parsed_q.get("reason") or "").strip()[:300] or ("Recommended preset: " + _scan_mode_label(prompts, rec_mode))
+                quality_res = {
+                    "recommended_mode": rec_mode,
+                    "recommended_label": _scan_mode_label(prompts, rec_mode),
+                    "quality": str(parsed_q.get("quality") or "").strip()[:40],
+                    "reason": reason,
+                    "issues": issues,
+                }
+            except Exception as e:
+                log_event("scan quality check (%s) warning: %s" % (slug, e))
+                quality_res["reason"] = "Quality check could not reach Ollama (%s)." % str(e)[:120]
+
+        if _SCAN_STOP.is_set():
+            _scan_set(running=False, stage="stopped", stage_label="Scan stopped", progress="")
+            return
+
+        # Step B2: Bounded glossary & twin confirmation (up to 3 batches of ~35 clusters)
+        clusters = data.get("clusters") or []
+        gsec = prompts.get("scan_glossary", {})
+        c_ctx = _ctx(settings, empty_glossary(), prompts)
+        batch_size = 35
+        batches = [clusters[i:i + batch_size] for i in range(0, min(len(clusters), batch_size * 3), batch_size)]
+        chars_added = 0
+        aliases_added = 0
+        terms_added = 0
+        twin_clusters_found = sum(1 for grp in clusters if len(grp) > 1)
+
+        with _LOCK:
+            gl_before = load_glossary(slug)
+            before_chars = len(gl_before.get("characters", []))
+            before_aliases = sum(len(c.get("aliases") or []) for c in gl_before.get("characters", []))
+            before_terms = len(gl_before.get("terms", []))
+
+        for bi, batch in enumerate(batches, 1):
+            if _SCAN_STOP.is_set():
+                _scan_set(running=False, stage="stopped", stage_label="Scan stopped", progress="")
+                return
+            _scan_set(
+                stage="glossary_scan",
+                stage_label="Confirming characters & spelling twins (%d/%d)..." % (bi, len(batches)),
+                progress="Step 3/3: glossary batch %d/%d" % (bi, len(batches)),
+            )
+            lines = []
+            for grp in batch:
+                lead = grp[0]
+                if len(grp) > 1:
+                    variants = ", ".join("%s (%dx, ch%d)" % (x["name"], x["count"], x["first_ch"]) for x in grp)
+                    lines.append("- TWIN CLUSTER: %s | context: %s" % (variants, lead["ctx"]))
+                else:
+                    lines.append("- %s (%dx across %d ch, first ch%d) | context: %s"
+                                 % (lead["name"], lead["count"], lead["chapters"], lead["first_ch"], lead["ctx"]))
+            if not lines or not gsec:
+                continue
+            try:
+                raw_g, _r = ollama_chat(
+                    settings,
+                    gsec.get("system", ""),
+                    fill(gsec.get("user", ""), {
+                        "book_title": book_title,
+                        "name_instructions": c_ctx.get("name_instructions", ""),
+                        "candidates": "\n".join(lines),
+                    }),
+                    fmt="json",
+                    temperature=0.1,
+                )
+                found = _parse_json_obj(raw_g)
+                if isinstance(found, dict):
+                    # Map first_ch from code scan so characters keep their true first chapter
+                    first_map = {_key(x["name"]): x["first_ch"] for grp in batch for x in grp}
+                    with _LOCK:
+                        gl2 = load_glossary(slug)
+                        if merge_glossary(gl2, found, 1, None):
+                            for ce in gl2.get("characters", []):
+                                if ce.get("auto") and ce.get("first_ch") == 1:
+                                    fc = first_map.get(_key(ce.get("name")))
+                                    if fc:
+                                        ce["first_ch"] = fc
+                            save_glossary(slug, gl2, machine=True)
+            except Exception as e:
+                log_event("scan glossary batch %d (%s) warning: %s" % (bi, slug, e))
+
+        with _LOCK:
+            gl_after = load_glossary(slug)
+            after_chars = len(gl_after.get("characters", []))
+            after_aliases = sum(len(c.get("aliases") or []) for c in gl_after.get("characters", []))
+            after_terms = len(gl_after.get("terms", []))
+            chars_added = max(0, after_chars - before_chars)
+            aliases_added = max(0, after_aliases - before_aliases)
+            terms_added = max(0, after_terms - before_terms)
+
+        res = {
+            "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "total_chapters": data.get("total_chapters", 0),
+            "candidates_checked": len(data.get("candidates") or []),
+            "twin_clusters_found": twin_clusters_found,
+            "recommended_mode": quality_res["recommended_mode"],
+            "recommended_label": quality_res["recommended_label"],
+            "quality": quality_res["quality"],
+            "reason": quality_res["reason"],
+            "issues": quality_res["issues"],
+            "characters_added": chars_added,
+            "aliases_merged": aliases_added,
+            "terms_added": terms_added,
+            "total_characters": after_chars,
+            "total_terms": after_terms,
+        }
+        write_json(_scan_path(slug), res)
+        log_event("scan finished (%s): recommended=%s, +%d chars, +%d twin aliases, +%d terms"
+                  % (slug, res["recommended_mode"], chars_added, aliases_added, terms_added))
+        _scan_set(running=False, stage="done", stage_label="Scan complete", progress="", error="")
+    except Exception as e:
+        log_event("scan failed (%s): %s" % (slug, str(e)[:300]))
+        _scan_set(running=False, stage="error", stage_label="Scan failed", progress="", error=str(e)[:300])

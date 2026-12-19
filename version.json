@@ -1,30 +1,31 @@
 {
-  "version": "1.4.6",
-  "tag": "v1.4.6",
-  "released": "2026-12-18",
+  "version": "1.5.0",
+  "tag": "v1.5.0",
+  "released": "2026-12-19",
   "notes": [
-    "Chapters that kept failing with \"reply too short\" are now saved instead of failing when the model only tightened wordy text: if every try gave a finished reply (not cut off) that was only too short, the longest of them is accepted as long as it has at least 35% of the source words and ends with a finished sentence like the original. Empty, cut-off or shorter replies still fail.",
-    "A chapter saved this way is marked \"condensed\" in the chapter list and above the polished text, with its word count, so it can be reviewed. Editing and saving the chapter removes the mark.",
-    "The log now shows every polish try of a chapter with its word count, the source word count, the ratio and why the model stopped, and says when a condensed reply was accepted."
+    "Scan Novel pass: scan a book before Chapter 1 to assess prose/translation quality (recommends Full MTL rewrite, Light polish, Light cleanup + TTS, or No polish needed / Listen-ready with one-click Apply preset) and build a clean initial character glossary with spelling-twin clustering.",
+    "Strict glossary & alias guardrails (shared by Scan Novel and late-appearing chapter auto-glossary): stops self-mapping no-op terms (and prunes existing ones automatically), blocks standalone generic titles/honorifics/roles/species as aliases, blocks groups/tribes/factions from being added as characters, and verifies cross-name alias merges while never overwriting your edits.",
+    "Chapter title generation for number-only chapters: chapters whose source title is just 'Chapter N' now generate a short 3-6 word title from the polished chapter text (avoiding the book title and recent chapter titles) and display/export as 'Chapter N: <Chapter Name>'.",
+    "Timeout + condensed fallback fix: an Ollama timeout or error on one try no longer discards a valid finished condensed reply from another try, and error logs include the best attempt's stats."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72836180,
-        "sha256": "66d11b4be2d5728a8505a05340fa598e41524def22793ba6bbb6fbccb6128e12"
+        "size": 72834515,
+        "sha256": "36665d4bb54178bc7a02f3ea2368dee416dd89eb595c350705b18a394651a351"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32380755,
-        "sha256": "fd07a6aae4d67df5de51a6e393d162cd4b7bc63a30b185134dfec908c5887f69"
+        "size": 32378296,
+        "sha256": "e9a77cd41b85d291196187ceaf0ec31095ef59105c473103003899908aa72a29"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10812196,
-      "sha256": "8e6a8bda33cd2fc9410739ac6678cc8df7ae6be67cb0f4fc0ff83add3968dd09"
+      "size": 10811899,
+      "sha256": "5af46b5d686a61c0ecfb19a0a3e31751bf7c066cacfaf23000adb795b1db277e"
     }
   }
 }

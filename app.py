@@ -520,8 +520,9 @@ def api_glossary_apply(slug):
 @app.post("/api/projects/<slug>/glossary/apply-undo")
 def api_glossary_apply_undo(slug):
     _proj_or_404(slug)
+    d = request.get_json(silent=True) or {}
     try:
-        res = P.undo_glossary_apply(slug)
+        res = P.undo_glossary_apply(slug, force_all=bool(d.get("force_all")))
     except FileNotFoundError as e:
         return err(e, 404)
     except RuntimeError as e:

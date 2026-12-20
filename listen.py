@@ -4,6 +4,7 @@ Reads polished chapters aloud paragraph by paragraph. Model files live in a "tts
 app.py / NovelPolisher.exe. Per-project files (created only when used): listen_state.json (where she stopped)
 and pronunciation.json (how names are spoken). The chapter text itself is never changed.
 """
+import gc
 import importlib
 import io
 import re
@@ -41,8 +42,54 @@ PAUSE_MAX = 1.5
 _ENGINE = {"k": None, "error": None, "loading": False}
 _ENGINE_LOCK = threading.Lock()
 _SYN_LOCK = threading.Lock()
+_SYN_SEM = threading.BoundedSemaphore(2)
+_CACHE_LOCK = threading.Lock()
 _CACHE = OrderedDict()
-_CACHE_MAX = 80
+_CACHE_MAX = 40
+_CACHE_MAX_BYTES = 24 * 1024 * 1024  # 24 MB cap to prevent MemoryError
+_CACHE_BYTES = 0
+
+
+def _is_mem_error(exc):
+    return isinstance(exc, MemoryError) or (
+        isinstance(exc, RuntimeError) and "can't start new thread" in str(exc).lower()
+    )
+
+
+def clear_caches(slug=None):
+    """1.5.6: Clear cached audio clips and (for slug or all) auto-generated name respellings."""
+    global _CACHE_BYTES
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _CACHE_BYTES = 0
+    if slug:
+        _AUTO_CACHE.pop(slug, None)
+    else:
+        _AUTO_CACHE.clear()
+
+
+def _cache_get(key):
+    with _CACHE_LOCK:
+        if key in _CACHE:
+            _CACHE.move_to_end(key)
+            return _CACHE[key]
+    return None
+
+
+def _cache_put(key, data):
+    global _CACHE_BYTES
+    size = len(data) if data else 0
+    if size > _CACHE_MAX_BYTES:
+        return
+    with _CACHE_LOCK:
+        old = _CACHE.pop(key, None)
+        if old is not None:
+            _CACHE_BYTES = max(0, _CACHE_BYTES - len(old))
+        _CACHE[key] = data
+        _CACHE_BYTES += size
+        while len(_CACHE) > _CACHE_MAX or _CACHE_BYTES > _CACHE_MAX_BYTES:
+            _, evicted = _CACHE.popitem(last=False)
+            _CACHE_BYTES = max(0, _CACHE_BYTES - len(evicted))
 
 
 def models_dir():
@@ -126,7 +173,10 @@ def load_pron(slug):
     out = []
     for e in d.get("entries", []) or []:
         if isinstance(e, dict) and str(e.get("name") or "").strip():
-            out.append({"name": str(e["name"]).strip(), "say": str(e.get("say") or "").strip()})
+            row = {"name": str(e["name"]).strip(), "say": str(e.get("say") or "").strip()}
+            if e.get("source") == "auto":
+                row["source"] = "auto"
+            out.append(row)
     return out
 
 
@@ -141,11 +191,83 @@ def save_pron(slug, entries):
         if n:
             if n.lower() not in by:
                 order.append(n.lower())
-            by[n.lower()] = {"name": n, "say": s}
+            row = {"name": n, "say": s}
+            if e.get("source") == "auto":
+                row["source"] = "auto"
+            by[n.lower()] = row
     clean = [by[k] for k in order]
     P.write_json(_pron_path(slug), {"entries": clean})
-    _CACHE.clear()
+    clear_caches(slug)
     return clean
+
+
+def clean_pron(slug):
+    """1.5.6: Clean stale/junk auto-suggested rows from pronunciation.json while ALWAYS preserving manual user rows.
+    Auto-suggested rows ('source': 'auto') that are 1-2 letter fragments, ordinary English words, or no longer in the
+    cleaned glossary are removed. Manual/untagged rows are never removed automatically; suspicious ones are returned
+    in 'flagged' so the user can review them by hand."""
+    entries = load_pron(slug)
+    if not entries:
+        return {"entries": [], "removed": [], "flagged": []}
+    gl = P.load_glossary(slug)
+    valid_tokens = set()
+    valid_names = set()
+    for c in gl.get("characters", []) or []:
+        if not isinstance(c, dict):
+            continue
+        for nm in (c.get("target"), c.get("name")):
+            nm_s = str(nm or "").strip()
+            if nm_s:
+                valid_names.add(nm_s.lower())
+                for tok in re.findall(r"[A-Za-z]+", nm_s):
+                    if len(tok) >= 3:
+                        valid_tokens.add(tok.lower())
+        for a in (c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []:
+            a_s = str(a or "").strip()
+            if not a_s or P.alias_problem(a_s):
+                continue
+            alpha = re.sub(r"[^A-Za-z]", "", a_s)
+            if alpha and len(alpha) <= 2:
+                continue
+            valid_names.add(a_s.lower())
+            for tok in re.findall(r"[A-Za-z]+", a_s):
+                if len(tok) >= 3:
+                    valid_tokens.add(tok.lower())
+
+    cand_words = []
+    for e in entries:
+        for w in re.findall(r"[A-Za-z]+", e["name"]):
+            if w not in cand_words:
+                cand_words.append(w)
+    stats = book_word_stats(slug, cand_words) if cand_words else None
+
+    kept, removed, flagged = [], [], []
+    for e in entries:
+        name = e["name"]
+        say = e["say"]
+        is_auto = (e.get("source") == "auto")
+        alpha = re.sub(r"[^A-Za-z]", "", name)
+        toks = [w.lower() for w in re.findall(r"[A-Za-z]+", name)]
+        reason = ""
+        if alpha and len(alpha) <= 2:
+            reason = "1-2 letter fragment"
+        elif len(toks) == 1 and wordcheck.is_ordinary_word(toks[0], stats):
+            reason = "ordinary English word"
+        elif name.lower() not in valid_names and not any(t in valid_tokens for t in toks):
+            reason = "not in current glossary"
+        if not reason:
+            kept.append(e)
+            continue
+        if is_auto:
+            removed.append({"name": name, "say": say, "reason": reason})
+        else:
+            # Always preserve manual/untagged user rows; only flag suspicious ones for review
+            kept.append(e)
+            if reason != "not in current glossary" or (len(toks) == 1 and respell(name, stats) == say):
+                flagged.append({"name": name, "say": say, "reason": reason})
+    if removed:
+        save_pron(slug, kept)
+    return {"entries": kept, "removed": removed, "flagged": flagged}
 
 
 # ---------------------------------------------------------------- pinyin names -> English-style spelling
@@ -361,14 +483,21 @@ def auto_names(slug):
         return OrderedDict(hit[1])
     gl = P.load_glossary(slug)
     names = [c.get("target") or c.get("name") for c in gl.get("characters", [])]
-    for c in gl.get("characters", []):     # 1.3.8: aliases kept by the review ("A Ran") are spoken the same way
-        names += [a for a in (c.get("aliases") or []) if isinstance(a, str)] if isinstance(c.get("aliases"), list) else []
+    for c in gl.get("characters", []):     # 1.5.6: skip 1-2 letter fragments and aliases failing alias_problem
+        for a in (c.get("aliases") or []) if isinstance(c.get("aliases"), list) else []:
+            if not isinstance(a, str):
+                continue
+            a_s = a.strip()
+            alpha = re.sub(r"[^A-Za-z]", "", a_s)
+            if not a_s or (alpha and len(alpha) <= 2) or P.alias_problem(a_s):
+                continue
+            names.append(a_s)
     toks = []
     for n in names:
         for tok in re.findall(r"[A-Za-z]+", str(n or "")):
-            if tok[:1].isupper() and tok not in toks:
+            if len(tok) >= 3 and tok[:1].isupper() and tok not in toks:
                 toks.append(tok)
-    cand = [t for t in toks if t.isalpha() and _segment(t)]
+    cand = [t for t in toks if t.isalpha() and len(t) >= 3 and _segment(t)]
     stats = book_word_stats(slug, cand) if cand else None
     out = OrderedDict()
     for tok in cand:
@@ -592,7 +721,15 @@ def done_chapters(slug, mode=None):
     for c in proj.get("chapters", []):
         src = _source_of(c, mode)
         if src:
-            out.append({"num": int(c["num"]), "title": _title_of(c, src), "source": src})
+            num = int(c["num"])
+            title = _title_of(c, src)
+            path = P.pol_path(slug, num) if src == "polished" else P.src_path(slug, num)
+            try:
+                st = path.stat()
+                sig = "%d:%d:%s" % (st.st_mtime_ns, st.st_size, title)
+            except OSError:
+                sig = title
+            out.append({"num": num, "title": title, "source": src, "sig": sig})
     return out
 
 
@@ -641,20 +778,33 @@ def pad_tail(samples, sr, pad=TAIL_PAD_SEC):
 
 def synth(text, voice, speed):
     key = (text, voice, speed)
-    if key in _CACHE:
-        _CACHE.move_to_end(key)
-        return _CACHE[key]
-    k = get_engine()
-    with _SYN_LOCK:
-        if key in _CACHE:
-            return _CACHE[key]
-        lang = "en-gb" if voice.startswith("b") else "en-us"
-        samples, sr = k.create(text, voice=voice, speed=speed, lang=lang)
-        data = _wav(pad_tail(samples, sr), sr)
-    _CACHE[key] = data
-    while len(_CACHE) > _CACHE_MAX:
-        _CACHE.popitem(last=False)
-    return data
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+    if not _SYN_SEM.acquire(timeout=30):
+        raise TimeoutError("Speech engine is busy with other paragraphs. Wait a moment and try again.")
+    try:
+        hit = _cache_get(key)
+        if hit is not None:
+            return hit
+        k = get_engine()
+        with _SYN_LOCK:
+            hit = _cache_get(key)
+            if hit is not None:
+                return hit
+            lang = "en-gb" if voice.startswith("b") else "en-us"
+            samples, sr = k.create(text, voice=voice, speed=speed, lang=lang)
+            data = _wav(pad_tail(samples, sr), sr)
+        _cache_put(key, data)
+        return data
+    except Exception as e:
+        if _is_mem_error(e):
+            clear_caches()
+            gc.collect()
+            raise MemoryError("The computer ran low on memory while generating speech. Audio cache was cleared — wait a moment and press Play again.")
+        raise
+    finally:
+        _SYN_SEM.release()
 
 
 # ---------------------------------------------------------------- routes
@@ -736,7 +886,13 @@ def api_audio(slug):
         text = speak_text(slug, text, request.args.get("auto", "1") != "0")
         try:
             data = synth(text, voice, speed)
+        except (MemoryError, TimeoutError) as e:
+            return jsonify({"ok": False, "error": str(e)}), 503
         except Exception as e:
+            if _is_mem_error(e):
+                clear_caches()
+                gc.collect()
+                return jsonify({"ok": False, "error": "The computer ran low on memory while generating speech. Audio cache was cleared — wait a moment and press Play again."}), 503
             return jsonify({"ok": False, "error": str(e)}), 500
     return Response(data, mimetype="audio/wav", headers={"Cache-Control": "no-store"})
 
@@ -753,6 +909,13 @@ def api_pron_save(slug):
     _slug_ok(slug)
     d = request.get_json(silent=True) or {}
     return jsonify({"ok": True, "entries": save_pron(slug, d.get("entries"))})
+
+
+@bp.post("/api/projects/<slug>/listen/pronunciation/clean")
+def api_pron_clean(slug):
+    _slug_ok(slug)
+    res = clean_pron(slug)
+    return jsonify({"ok": True, "entries": res["entries"], "removed": res["removed"], "flagged": res["flagged"]})
 
 
 @bp.post("/api/listen/preview")
@@ -780,7 +943,13 @@ def api_preview():
     try:
         speed = round(max(0.5, min(float(d.get("speed") or 1.0), 2.0)), 2)
         data = synth(text, voice, speed)
+    except (MemoryError, TimeoutError) as e:
+        return jsonify({"ok": False, "error": str(e)}), 503
     except Exception as e:
+        if _is_mem_error(e):
+            clear_caches()
+            gc.collect()
+            return jsonify({"ok": False, "error": "The computer ran low on memory while generating speech. Audio cache was cleared — wait a moment and try again."}), 503
         return jsonify({"ok": False, "error": str(e)}), 500
     headers = {"Cache-Control": "no-store"}
     if spoken is not None:

@@ -752,7 +752,7 @@ $("vptitle").oninput = function () { S.dirty = true; };
 $("btnSave").onclick = function () {
   if (!S.slug || !S.sel) return;
   api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/chapter/" + S.sel, { polished: $("pol").value, title: $("vptitle").value })
-    .then(function () { S.dirty = false; banner("Chapter " + S.sel + " saved.", "info"); refresh(false).then(function () { showChapter(S.sel, true); }); })
+    .then(function () { S.dirty = false; banner("Chapter " + S.sel + " saved.", "info"); refresh(false).then(function () { showChapter(S.sel, true); if (window.NPListenReload) window.NPListenReload(); }); })
     .catch(function (e) { banner(e.message); });
 };
 $("btnRepolish").onclick = function () {
@@ -760,7 +760,7 @@ $("btnRepolish").onclick = function () {
   if (S.dirty && !confirm("Discard unsaved edits and re-polish?")) return;
   S.dirty = false;
   api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/chapter/" + S.sel + "/repolish", { settings: settingsFromUI() })
-    .then(function () { refresh(false); }).catch(function (e) { banner(e.message); });
+    .then(function () { refresh(false); if (window.NPListenReload) window.NPListenReload(); }).catch(function (e) { banner(e.message); });
 };
 $("clearGloss").onclick = function () {
   if (!S.slug) return;
@@ -821,12 +821,17 @@ $("gClean").onclick = function () {
       renderGlossary();
       var r = j.result || {};
       var total = (r.removed_characters || 0) + (r.removed_aliases || 0) + (r.merged_twins || 0) + (r.removed_terms || 0);
+      var warnNote = "";
+      if (r.warning_count) {
+        var ws = (r.warnings || []).slice(0, 4).map(function (w) { return w.source + " → " + w.target + " (" + w.reason + ")"; }).join("; ");
+        warnNote = " Note: " + r.warning_count + " manual alias/term rule(s) were left untouched for review and skipped from Apply: " + ws + (r.warning_count > 4 ? "…" : "") + ".";
+      }
       if (!total) {
-        banner("Glossary is already clean (no invalid entries, bad aliases, split twins, or no-op terms found).", "info");
+        banner("Glossary is already clean (no invalid entries, bad aliases, split twins, or no-op terms found)." + warnNote, "info");
       } else {
         banner("Cleaned glossary: -" + (r.removed_characters || 0) + " invalid characters, -" + (r.removed_aliases || 0) +
           " bad aliases, " + (r.merged_twins || 0) + " spelling twins merged, -" + (r.removed_terms || 0) +
-          " no-op terms" + (r.backup ? " (backup: glossary_backups/" + r.backup + ")" : "") + ".", "info");
+          " no-op terms" + (r.backup ? " (backup: glossary_backups/" + r.backup + ")" : "") + "." + warnNote, "info");
       }
       refresh(false);
     })
@@ -877,7 +882,7 @@ function renderApplyPreview(prev) {
           " across " + (r.chapters_updated || 0) + " chapter" + ((r.chapters_updated || 0) === 1 ? "" : "s") +
           (r.titles_updated ? (" and " + r.titles_updated + " title" + (r.titles_updated === 1 ? "" : "s")) : "") +
           (r.synopsis_updated ? " (plus synopsis)" : "") + ". Use Undo Last Apply to revert.", "info");
-        refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); });
+        refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); if (window.NPListenReload) window.NPListenReload(); });
       })
       .catch(function (e) { banner(e.message); });
   };
@@ -894,15 +899,28 @@ $("gApply").onclick = function () {
 };
 $("gUndoApply").onclick = function () {
   if (!S.slug) return;
-  if (!confirm("Undo the last Apply to Chapters run and restore the previous polished chapters?")) return;
-  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/apply-undo", {})
+  var forceAll = !!(S.gloss && S.gloss._undoHasSkipped);
+  var q = forceAll
+    ? "Restore the remaining chapter(s) that were edited or re-polished after Apply? This will overwrite those post-Apply changes."
+    : "Undo the last Apply to Chapters run and restore the previous polished chapters? Chapters edited or re-polished after Apply will be preserved.";
+  if (!confirm(q)) return;
+  api("POST", "/api/projects/" + encodeURIComponent(S.slug) + "/glossary/apply-undo", { force_all: forceAll })
     .then(function (j) {
       var r = j.result || {};
-      if (S.gloss) S.gloss.can_undo_glossary_apply = false;
-      $("gUndoApply").style.display = "none";
-      banner("Restored " + (r.restored_chapters || 0) + " chapter" + ((r.restored_chapters || 0) === 1 ? "" : "s") +
-        (r.restored_synopsis ? " and synopsis" : "") + " from Undo backup.", "info");
-      refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); });
+      var skipped = r.skipped_modified || [];
+      if (S.gloss) {
+        S.gloss.can_undo_glossary_apply = !!r.can_undo;
+        S.gloss._undoHasSkipped = skipped.length > 0 && !!r.can_undo;
+      }
+      $("gUndoApply").style.display = r.can_undo ? "" : "none";
+      var msg = "Restored " + (r.restored_chapters || 0) + " chapter" + ((r.restored_chapters || 0) === 1 ? "" : "s") +
+        (r.restored_synopsis ? " and synopsis" : "") + " from Undo backup.";
+      if (skipped.length) {
+        msg += " Preserved " + skipped.length + " chapter(s) modified after Apply (Ch. " + skipped.slice(0, 8).join(", ") +
+          (skipped.length > 8 ? "…" : "") + "). Click Undo Last Apply again if you want to overwrite them too.";
+      }
+      banner(msg, "info");
+      refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); if (window.NPListenReload) window.NPListenReload(); });
     })
     .catch(function (e) { banner(e.message); });
 };
@@ -1176,7 +1194,7 @@ function renderRegen(st) {
         renderRegen(s2);
         if (!s2.running) {
           clearInterval(REGEN_UI.poll); REGEN_UI.poll = null;
-          refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); });
+          refresh(false).then(function () { if (S.sel && !S.dirty) showChapter(S.sel, true); if (window.NPListenReload) window.NPListenReload(); });
         }
       }).catch(function () {});
     }, 2000);
@@ -1239,6 +1257,7 @@ function renderOCF(st) {
           refresh(false).then(function () {
             if (S.sel && !S.dirty) showChapter(S.sel, true);
             if (typeof loadGlossary === "function") loadGlossary();
+            if (window.NPListenReload) window.NPListenReload();
           });
         }
       }).catch(function () {});

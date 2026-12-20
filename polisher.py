@@ -1,9 +1,11 @@
 """polisher.py - Ollama client, per-book resumable project store, background polish worker and glossary (stdlib only)."""
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import urllib.error
@@ -886,10 +888,77 @@ def _core_name_tokens(name):
     return core
 
 
+def _notify_listen_cache_clear(slug=None):
+    """1.5.6: Clear Listen tab's in-memory audio/auto-name caches when loaded (safe no-op in plain variant)."""
+    mod = sys.modules.get("listen")
+    fn = getattr(mod, "clear_caches", None) if mod is not None else None
+    if callable(fn):
+        try:
+            fn(slug)
+        except Exception:
+            pass
+
+
+def _glossary_name_context(gl):
+    """1.5.6: Index canonical character names, shared surname/token counts, and protected multi-word names."""
+    token_char_count = {}
+    char_tokens_by_canon = {}
+    multi_word_canons = []
+    protect_names = []
+    seen_protect = set()
+    for c in ((gl or {}).get("characters") or []):
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        canon = str(c.get("target") or "").strip() or name
+        if not canon:
+            continue
+        ck = _key(canon)
+        toks = set(t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", canon)))
+        core_toks = set(_core_name_tokens(canon))
+        if ck not in char_tokens_by_canon:
+            char_tokens_by_canon[ck] = set()
+            for t in (core_toks or toks):
+                token_char_count[t] = token_char_count.get(t, 0) + 1
+        char_tokens_by_canon[ck].update(toks)
+        words_l = tuple(t.lower() for t in re.findall(r"[A-Za-z]+", canon))
+        if len(words_l) >= 2:
+            multi_word_canons.append((canon, ck, words_l))
+        for nm in (canon, name):
+            if nm and nm not in seen_protect:
+                seen_protect.add(nm)
+                protect_names.append(nm)
+    for t in ((gl or {}).get("terms") or []):
+        if not isinstance(t, dict):
+            continue
+        tgt = str(t.get("target") or "").strip()
+        if tgt and tgt not in seen_protect and " " in tgt:
+            seen_protect.add(tgt)
+            protect_names.append(tgt)
+    return {
+        "token_char_count": token_char_count,
+        "char_tokens_by_canon": char_tokens_by_canon,
+        "multi_word_canons": multi_word_canons,
+        "protect_names": protect_names,
+    }
+
+
+def _contains_word_seq(haystack, needle):
+    if not needle or len(haystack) < len(needle):
+        return False
+    n = len(needle)
+    for i in range(len(haystack) - n + 1):
+        if haystack[i:i + n] == needle:
+            return True
+    return False
+
+
 def is_spelling_twin(a, b):
-    """1.5.0: True when two name strings look like spelling or transliteration twins of the same name
+    """1.5.6: True when two name strings look like spelling or transliteration twins of the same name
     (e.g. Felemon/Felomon, Stephen/Steven/Steve, Hercules/Heracles, Gegard/Gegado, Kain/Cain, Luen/Ruen,
-    Gilbert/Gilberts, Joan/Jeanne, Glutton/Gluttony, Gobu Tian/Goblin Tian)."""
+    Gilbert/Gilberts, Joan/Jeanne, Glutton/Gluttony, Gobu Tian/Goblin Tian).
+    Never merges a full multi-word name with a bare surname/title form (Murong Ju vs Miss Murong) or
+    distinct characters that only share a surname (Murong Zong vs Murong Zheng/Sheng/Zongjian)."""
     la = name_letters(a)
     lb = name_letters(b)
     if not la or not lb:
@@ -900,9 +969,12 @@ def is_spelling_twin(a, b):
     ca_toks = _core_name_tokens(a)
     cb_toks = _core_name_tokens(b)
     if ca_toks and cb_toks:
-        # 1.5.2: Multi-word names sharing a clan/family token (e.g. Gobu Tian vs Gobu Shan / Gobu Jian,
-        # Lin Ming vs Lin Feng). Return directly from this branch so we NEVER fall through to concatenating
-        # "gobutian" vs "gobujian" (which falsely matched edit distance 1).
+        # 1.5.6: A multi-word full name and a 1-core-token surname/title form (e.g. Murong Ju vs Miss Murong)
+        # are never spelling twins — do NOT fall through to concatenating "murongju" vs "murong".
+        if (len(ca_toks) >= 2) != (len(cb_toks) >= 2):
+            return False
+        # 1.5.2 / 1.5.6: Multi-word names sharing a clan/family token (e.g. Gobu Tian vs Gobu Shan / Gobu Jian,
+        # Murong Zong vs Murong Zheng / Murong Sheng / Murong Zongjian). Return directly from this branch.
         if len(ca_toks) >= 2 and len(cb_toks) >= 2 and (set(ca_toks) & set(cb_toks)):
             ra = "".join(t for t in ca_toks if t not in cb_toks)
             rb = "".join(t for t in cb_toks if t not in ca_toks)
@@ -910,13 +982,14 @@ def is_spelling_twin(a, b):
                 return True
             if not ra or not rb:
                 return False
-            # Genuine transliteration prefix twin (e.g. Gobu Tian / Goblin Tian -> ra='gobu', rb='goblin')
-            if len(ra) >= 3 and len(rb) >= 3 and ra[:3] == rb[:3]:
+            # Genuine transliteration prefix twin (e.g. Gobu Tian / Goblin Tian -> ra='gobu', rb='goblin'),
+            # but NOT distinct given names like zong vs zongjian (length diff > 2 or edit distance > 2).
+            if len(ra) >= 4 and len(rb) >= 4 and ra[:3] == rb[:3] and abs(len(ra) - len(rb)) <= 2 and _edit_distance(ra, rb) <= 2:
                 return True
-            # Short differing tokens (<=4 letters) with different phonetic first letters are different people
-            # (e.g. Gobu Tian vs Gobu Shan vs Gobu Jian, Lin Ming vs Lin Feng)
-            if min(len(ra), len(rb)) <= 4 and not _same_phonetic_first(ra, rb):
-                return False
+            # 1.5.6: Short differing given names after a shared surname (<= 5 letters, e.g. zong/zheng/sheng,
+            # ju/mei, tian/shan, ming/feng) are different people unless they are a 1-edit typo with same first letter.
+            if min(len(ra), len(rb)) <= 5:
+                return len(ra) >= 4 and len(rb) >= 4 and ra[0] == rb[0] and _edit_distance(ra, rb) == 1
             return is_spelling_twin(ra, rb)
         a_str = "".join(ca_toks)
         b_str = "".join(cb_toks)
@@ -953,36 +1026,57 @@ def is_spelling_twin(a, b):
     return False
 
 
-def can_verify_alias(alias_name, target_entry):
-    """1.5.0: Deterministic verification before attaching alias_name to target_entry automatically.
+def can_verify_alias(alias_name, target_entry, gl_ctx=None):
+    """1.5.6: Deterministic verification before attaching alias_name to target_entry automatically.
     Allows:
       - spelling/transliteration twin similarity (is_spelling_twin), OR
-      - explicit shared core-name token / title-form / diminutive overlap (e.g. Lin / Ah Lin / Miss Lin / Lin Tian).
-    Blocks unverified cross-name merges like Dennis -> Lin Tian, Maya -> Lia, Lady Elizabeth -> One-Eyed Owl."""
+      - explicit shared core-name token / title-form / diminutive overlap (e.g. Ah Lin / Miss Lin -> Lin Tian).
+    Blocks 1-2 letter fragments ('Mu'), bare/titled shared surnames when multiple characters share that surname
+    ('Murong', 'girl Murong', 'Miss Murong'), aliases containing another full canonical name ('La Murong Lingran'),
+    and unverified cross-name merges."""
     if not isinstance(target_entry, dict):
+        return False
+    s_alias = str(alias_name or "").strip()
+    if not s_alias:
+        return False
+    alpha = re.sub(r"[^A-Za-z]", "", s_alias)
+    if alpha and len(alpha) <= 2:
         return False
     refs = [target_entry.get("name"), target_entry.get("target")]
     refs = [str(r or "").strip() for r in refs if str(r or "").strip()]
     if not refs:
         return False
-    a_core = _core_name_tokens(alias_name)
+    a_words = tuple(t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", s_alias)))
+    a_core = _core_name_tokens(s_alias)
+    # 1.5.6: Block aliases that wrap a full multi-word canonical name with extra words (e.g. "La Murong Lingran")
+    # or contain another character's full multi-word canonical name.
     for ref in refs:
-        if is_spelling_twin(alias_name, ref):
+        r_words = tuple(t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", ref)))
+        if len(r_words) >= 2 and len(a_words) > len(r_words) and _contains_word_seq(a_words, r_words):
+            return False
+    if gl_ctx:
+        ref_keys = {_key(r) for r in refs}
+        tcc = gl_ctx.get("token_char_count") or {}
+        if len(a_core) == 1 and tcc.get(a_core[0], 0) >= 2:
+            return False
+        for _, ck, mw_words in (gl_ctx.get("multi_word_canons") or ()):
+            if ck not in ref_keys and _contains_word_seq(a_words, mw_words):
+                return False
+    for ref in refs:
+        if is_spelling_twin(s_alias, ref):
             return True
         r_core = _core_name_tokens(ref)
         if not a_core or not r_core:
             continue
-        # Shared proper-name token (e.g. "Miss Lin" / "Ah Lin" / "Lin'er" / "Lin" -> "Lin Tian")
+        # Shared proper-name token (e.g. "Miss Lin" / "Ah Lin" / "Lin'er" -> "Lin Tian")
         shared = [t for t in a_core if len(t) >= 2 and t in r_core]
         if shared:
-            # Make sure we don't merge two multi-word names that only share a common word while having unrelated surnames/given names
-            # If alias has 1 core token (e.g. "Miss Lin" -> ["lin"]) and target has ["lin", "tian"], that's a verified short/title form.
             if len(a_core) == 1 or len(r_core) == 1 or len(shared) >= min(len(a_core), len(r_core)):
                 return True
-            # Multi-word overlap with remaining token being a twin/prefix (Gobu Tian / Goblin Tian)
+            # Multi-word overlap with remaining token being a strict twin (Gobu Tian / Goblin Tian)
             rem_a = "".join(t for t in a_core if t not in shared)
             rem_r = "".join(t for t in r_core if t not in shared)
-            if rem_a and rem_r and (rem_a[:3] == rem_r[:3] or is_spelling_twin(rem_a, rem_r)):
+            if rem_a and rem_r and is_spelling_twin(rem_a, rem_r):
                 return True
         # Single core token twin against any single token of target (e.g. "Steve" -> "Stephen Miller")
         if len(a_core) == 1:
@@ -1054,15 +1148,15 @@ def merge_glossary(gl, found, chapter_num, text=None, stats=None):
     attached = []
 
     def _attach(e, a):
-        """1.5.0: add a as an alias of e only when it passes all code guardrails: not a generic title/role/species,
-        not a group/faction, no gender-title conflict, not already taken, and verified as a spelling twin or
-        shared-name/title form of e."""
+        """1.5.6: add a as an alias of e only when it passes all code guardrails: not a generic title/role/species,
+        not a group/faction, no gender-title conflict, not already taken, not a 1-2 letter fragment or shared surname,
+        does not contain another full canonical name, and verified as a spelling twin or shared-name/title form of e."""
         a = re.sub(r"\s+", " ", str(a or "")).strip()
         if not a or len(a) > 60 or _key(a) in by_name or title_conflict(a, e):
             return False
         if alias_problem(a, stats):
             return False
-        if not can_verify_alias(a, e):
+        if not can_verify_alias(a, e, gl_ctx=_glossary_name_context(gl)):
             return False
         al = alias_list(e.get("aliases") or [], e.get("name"))
         if len(al) >= MAX_ALIASES:
@@ -2477,8 +2571,11 @@ def clean_glossary(slug):
         removed_aliases = 0
         merged_twins = 0
         details = []
+        warnings = []
+        gl_ctx = _glossary_name_context(gl)
 
-        # Step 1 & 2: filter invalid non-edited characters and clean their aliases + prompt-echo notes
+        # Step 1 & 2: filter invalid non-edited characters and clean their aliases + prompt-echo notes.
+        # User-edited rows (auto: false) are NEVER silently deleted; unsafe aliases on them are surfaced in warnings.
         kept = []
         for c in gl.get("characters", []) or []:
             if not isinstance(c, dict):
@@ -2487,6 +2584,11 @@ def clean_glossary(slug):
             if not name:
                 continue
             if _is_user_edited(c):
+                canon = str(c.get("target") or "").strip() or name
+                for a in alias_list(c.get("aliases") or [], name):
+                    why_u = _unsafe_replace_reason(a, canon, gl_ctx=gl_ctx, stats=stats, is_term=False)
+                    if why_u:
+                        warnings.append({"kind": "alias", "source": a, "target": canon, "reason": why_u})
                 kept.append(c)
                 continue
             why = auto_name_problem(name, stats)
@@ -2502,13 +2604,25 @@ def clean_glossary(slug):
             if als:
                 good_als = []
                 for a in als:
-                    if alias_problem(a, stats) or title_conflict(a, c) or not can_verify_alias(a, c):
+                    if alias_problem(a, stats) or title_conflict(a, c) or not can_verify_alias(a, c, gl_ctx=gl_ctx):
                         removed_aliases += 1
                         details.append("Removed alias '%s' from '%s'" % (a, name))
                     else:
                         good_als.append(a)
                 c["aliases"] = good_als
             kept.append(c)
+
+        # Flag unsafe glossary terms for review without deleting them
+        for t in gl.get("terms", []) or []:
+            if not isinstance(t, dict):
+                continue
+            tsrc = str(t.get("source") or "").strip()
+            ttgt = str(t.get("target") or "").strip()
+            if not tsrc or not ttgt or _key(tsrc) == _key(ttgt):
+                continue
+            why_t = _unsafe_replace_reason(tsrc, ttgt, gl_ctx=gl_ctx, stats=stats, is_term=True)
+            if why_t:
+                warnings.append({"kind": "term", "source": tsrc, "target": ttgt, "reason": why_t})
 
         # Step 3: merge already-split non-edited spelling-twin rows
         merged_into = {}  # index -> canonical index
@@ -2528,10 +2642,10 @@ def clean_glossary(slug):
                     src_name = str(src_c.get("name") or "").strip()
                     canon_name = str(canon.get("name") or "").strip()
                     cand_als = list(canon.get("aliases") or [])
-                    if src_name and not alias_problem(src_name, stats) and not title_conflict(src_name, canon):
+                    if src_name and not alias_problem(src_name, stats) and not title_conflict(src_name, canon) and can_verify_alias(src_name, canon, gl_ctx=gl_ctx):
                         cand_als.append(src_name)
                     for a in (src_c.get("aliases") or []):
-                        if not alias_problem(a, stats) and not title_conflict(a, canon) and can_verify_alias(a, canon):
+                        if not alias_problem(a, stats) and not title_conflict(a, canon) and can_verify_alias(a, canon, gl_ctx=gl_ctx):
                             cand_als.append(a)
                     canon["aliases"] = alias_list(cand_als, canon_name)
                     canon["seen"] = int(canon.get("seen") or 1) + int(src_c.get("seen") or 1)
@@ -2555,8 +2669,9 @@ def clean_glossary(slug):
         if changed:
             bk = backup_glossary(slug)
             save_glossary(slug, gl, machine=True)
-            log_event("clean_glossary (%s): -%d chars, -%d aliases, %d twin merges, -%d no-op terms (backup %s)"
-                      % (slug, removed_characters, removed_aliases, merged_twins, removed_terms, bk))
+            _notify_listen_cache_clear(slug)
+            log_event("clean_glossary (%s): -%d chars, -%d aliases, %d twin merges, -%d no-op terms, %d warnings (backup %s)"
+                      % (slug, removed_characters, removed_aliases, merged_twins, removed_terms, len(warnings), bk))
         return {
             "removed_characters": removed_characters,
             "removed_aliases": removed_aliases,
@@ -2565,6 +2680,8 @@ def clean_glossary(slug):
             "total_characters": len(gl["characters"]),
             "total_terms": len(gl["terms"]),
             "details": details[:100],
+            "warnings": warnings[:100],
+            "warning_count": len(warnings),
             "backup": bk,
         }
 
@@ -2577,33 +2694,68 @@ def can_undo_glossary_apply(slug):
     return _undo_apply_path(slug).is_file()
 
 
-def _is_safe_replace_alias(alias, stats=None):
-    """1.5.2: True when an alias is safe for deterministic whole-book replacement (never a generic single word/title)."""
-    s = str(alias or "").strip()
-    if not s or len(s) < 2:
-        return False
-    if alias_problem(s, stats):
-        return False
-    toks = [t.lower() for t in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", s))]
-    if len(toks) == 1:
-        w = toks[0]
+def _unsafe_replace_reason(source, target="", gl_ctx=None, stats=None, is_term=False):
+    """1.5.6: Why a source -> target rule is unsafe for deterministic whole-book replacement, or '' when safe.
+    Applies to BOTH character aliases/renames and glossary terms:
+      - Blocks 1-2 letter fragments ('Mu').
+      - Blocks single-token generic/title/ordinary words, single-token self-prefixes ('Murong' -> 'Murong Lingran',
+        'Gobu' -> 'Gobu Yue', 'Church' -> 'Holy Church'), and single tokens shared with another character's name
+        ('Xiao' -> 'Murong Lingran' when 'Mrs. Xiao' / 'Xiao Shi' exist).
+      - Blocks title + shared-surname forms ('Sister Murong', 'Miss Murong') when multiple characters share that surname."""
+    s = str(source or "").strip()
+    t = str(target or "").strip()
+    if not s or len(s) <= 2:
+        return "1-2 letter fragment"
+    alpha = re.sub(r"[^A-Za-z]", "", s)
+    if alpha and len(alpha) <= 2:
+        return "1-2 letter fragment"
+    if not is_term and alias_problem(s, stats):
+        return alias_problem(s, stats)
+    src_toks = [w.lower() for w in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", s))]
+    tgt_toks = [w.lower() for w in re.findall(r"[A-Za-z]+", re.sub(r"['\u2019]s\b", "", t))]
+    tcc = (gl_ctx or {}).get("token_char_count") or {}
+    ctbc = (gl_ctx or {}).get("char_tokens_by_canon") or {}
+    tgt_key = _key(t)
+    if len(src_toks) == 1:
+        w = src_toks[0]
         if w in _GENERIC_ALIAS_WORDS or w in wordcheck.TITLE_WORDS or w in _SOUND_EFFECT_WORDS or wordcheck.is_ordinary_word(w, stats):
-            return False
-    return True
+            return "generic or ordinary single word"
+        if tgt_toks and w in tgt_toks:
+            return "single token inside its own target"
+        if tcc.get(w, 0) >= 2:
+            return "shared surname/token across multiple characters"
+        if any(w in toks for ck, toks in ctbc.items() if ck != tgt_key):
+            return "shared token with another character"
+    # Multi-word source that is only title/generic words + a single shared character surname (e.g. "Sister Murong")
+    src_core = _core_name_tokens(s)
+    if len(src_core) == 1 and tcc.get(src_core[0], 0) >= 2:
+        non_core = [w for w in src_toks if w != src_core[0]]
+        if not non_core or all(w in _GENERIC_ALIAS_WORDS or w in wordcheck.TITLE_WORDS or w in _DIMINUTIVE_WORDS for w in non_core):
+            return "title + shared surname across multiple characters"
+    return ""
+
+
+def _is_safe_replace_alias(alias, stats=None, target="", gl_ctx=None):
+    """1.5.6: True when an alias is safe for deterministic whole-book replacement."""
+    return not _unsafe_replace_reason(alias, target=target, gl_ctx=gl_ctx, stats=stats, is_term=False)
 
 
 def build_glossary_replace_rules(gl, stats=None):
-    """1.5.1: Build deterministic longest-first whole-word replacement rules from glossary terms and safe character
-    aliases/targets. Excludes unsafe single generic words (Boss, King, Elder, Goblin, System, etc.)."""
+    """1.5.6: Build deterministic longest-first whole-word replacement rules from glossary terms and safe character
+    aliases/targets. Enforces the same safety guardrails on BOTH terms and aliases (no 1-2 letter fragments, no
+    single-token self-prefixes, no generic words, and no shared character surnames)."""
     by_src = {}  # lower_src -> {"source": ..., "target": ..., "kind": ...}
+    gl_ctx = _glossary_name_context(gl)
 
-    # 1. Terms (explicit source -> target where source != target)
+    # 1. Terms (explicit source -> target where source != target, with full safety checks)
     for t in (gl or {}).get("terms", []) or []:
         if not isinstance(t, dict):
             continue
         src = str(t.get("source") or "").strip()
         tgt = str(t.get("target") or "").strip()
         if not src or not tgt or _key(src) == _key(tgt):
+            continue
+        if _unsafe_replace_reason(src, tgt, gl_ctx=gl_ctx, stats=stats, is_term=True):
             continue
         by_src.setdefault(_key(src), {"source": src, "target": tgt, "kind": "term"})
 
@@ -2615,12 +2767,12 @@ def build_glossary_replace_rules(gl, stats=None):
         if not name:
             continue
         canon = str(c.get("target") or "").strip() or name
-        if _key(name) != _key(canon) and _is_safe_replace_alias(name, stats):
+        if _key(name) != _key(canon) and _is_safe_replace_alias(name, stats, target=canon, gl_ctx=gl_ctx):
             by_src.setdefault(_key(name), {"source": name, "target": canon, "kind": "character"})
         for a in alias_list(c.get("aliases") or [], name):
             if _key(a) == _key(canon):
                 continue
-            if not _is_safe_replace_alias(a, stats):
+            if not _is_safe_replace_alias(a, stats, target=canon, gl_ctx=gl_ctx):
                 continue
             by_src.setdefault(_key(a), {"source": a, "target": canon, "kind": "alias"})
 
@@ -2631,26 +2783,50 @@ def build_glossary_replace_rules(gl, stats=None):
     return rules
 
 
-def _compile_replace_engine(rules):
-    """Compile a single-pass longest-first whole-word regex + exact lookup map for rules."""
+def _compile_replace_engine(rules, protect=None):
+    """1.5.6: Compile a strictly idempotent, single-pass longest-first whole-word regex + lookup map.
+    Includes every rule's target and every protected canonical name/term containing any rule source as a
+    longest-first no-op match so replacements never nest inside themselves or inflate Quality Check hits."""
     ordered = sorted(rules, key=lambda r: (-len(r["source"]), r["source"].lower()))
     if not ordered:
         return None, {}
-    pat = r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(r["source"]) for r in ordered) + r")(?![A-Za-z0-9_])"
+    lut = {}
+    all_tokens = []
+    seen = set()
+    sources = [r["source"] for r in ordered]
+    for r in ordered:
+        s = r["source"]
+        if s not in seen:
+            seen.add(s)
+            lut[s] = r
+            all_tokens.append(s)
+    # Add every rule target and any protected canonical name/term that contains any rule source as a no-op
+    candidates = [r["target"] for r in ordered if r.get("target")]
+    if protect:
+        candidates.extend(protect)
+    for p in candidates:
+        p = str(p or "").strip()
+        if not p or p in seen:
+            continue
+        if any(s in p for s in sources):
+            seen.add(p)
+            lut[p] = {"source": p, "target": p, "noop": True}
+            all_tokens.append(p)
+    all_tokens.sort(key=lambda s: (-len(s), s.lower()))
+    pat = r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(s) for s in all_tokens) + r")(?![A-Za-z0-9_])"
     rx = re.compile(pat)
-    lut = {r["source"]: r for r in ordered}
     return rx, lut
 
 
 def preview_glossary_apply(slug):
-    """1.5.1: Dry-run scan of all polished chapters, polished titles, and polished synopsis (never touches raw sources)."""
+    """1.5.6: Dry-run scan of all polished chapters, polished titles, and polished synopsis (never touches raw sources)."""
     proj = load_project(slug)
     gl = load_glossary(slug)
     rules = build_glossary_replace_rules(gl, stats=book_word_stats(slug, gl))
     if not rules:
         return {"rules": [], "total_hits": 0, "total_chapters": 0, "can_undo": can_undo_glossary_apply(slug)}
 
-    rx, lut = _compile_replace_engine(rules)
+    rx, lut = _compile_replace_engine(rules, protect=_glossary_name_context(gl)["protect_names"])
     hits_by_src = {r["source"]: 0 for r in rules}
     chs_by_src = {r["source"]: set() for r in rules}
     all_chs = set()
@@ -2701,9 +2877,14 @@ def preview_glossary_apply(slug):
     }
 
 
+def _text_hash(text):
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
+
+
 def apply_glossary_to_chapters(slug, selected_rules):
-    """1.5.1: Apply selected whole-word replacement rules to polished chapters, polished titles, and polished synopsis.
-    Saves a lightweight Undo backup (glossary_apply_undo.json) before writing. Never modifies raw source chapters."""
+    """1.5.6: Apply selected whole-word replacement rules to polished chapters, polished titles, and polished synopsis.
+    Saves a lightweight Undo backup (glossary_apply_undo.json) with post-apply hashes before writing, refreshes
+    chapter word counts, and clears Listen caches. Never modifies raw source chapters."""
     with _LOCK:
         if JOB.get("running"):
             raise RuntimeError("a polish job is running; stop it before applying glossary replacements")
@@ -2724,7 +2905,8 @@ def apply_glossary_to_chapters(slug, selected_rules):
             return {"replaced": 0, "chapters_updated": 0, "titles_updated": 0, "synopsis_updated": False,
                     "can_undo": can_undo_glossary_apply(slug)}
 
-        rx, lut = _compile_replace_engine(clean_rules)
+        gl = load_glossary(slug)
+        rx, lut = _compile_replace_engine(clean_rules, protect=_glossary_name_context(gl)["protect_names"])
         proj = load_project(slug)
         undo_chapters = {}
         replaced = 0
@@ -2736,8 +2918,11 @@ def apply_glossary_to_chapters(slug, selected_rules):
         def _sub(text):
             cnt = [0]
             def _rep(m):
+                entry = lut.get(m.group(0))
+                if not entry or entry.get("noop"):
+                    return m.group(0)
                 cnt[0] += 1
-                return lut[m.group(0)]["target"]
+                return entry["target"]
             out = rx.sub(_rep, text)
             return out, cnt[0]
 
@@ -2751,11 +2936,18 @@ def apply_glossary_to_chapters(slug, selected_rules):
             new_txt, c_txt = _sub(old_txt) if old_txt else (old_txt, 0)
             new_pt, c_pt = _sub(old_pt) if old_pt else (old_pt, 0)
             if c_txt > 0 or c_pt > 0:
-                undo_chapters[str(num)] = {"text": old_txt if c_txt > 0 else None, "title": old_pt if c_pt > 0 else None}
+                undo_chapters[str(num)] = {
+                    "text": old_txt if c_txt > 0 else None,
+                    "title": old_pt if c_pt > 0 else None,
+                    "applied_hash": _text_hash(new_txt) if c_txt > 0 else None,
+                    "applied_title": new_pt if c_pt > 0 else None,
+                }
                 if c_txt > 0:
                     write_text(p, new_txt)
+                    ch["polished_words"] = words(new_txt)
                     chapters_updated += 1
                     replaced += c_txt
+                    proj_changed = True
                 if c_pt > 0:
                     ch["polished_title"] = new_pt
                     titles_updated += 1
@@ -2776,6 +2968,7 @@ def apply_glossary_to_chapters(slug, selected_rules):
         if replaced > 0:
             undo_payload = {
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "created_ts": time.time(),
                 "rules": clean_rules,
                 "chapters": undo_chapters,
                 "synopsis_polished": undo_syn,
@@ -2783,6 +2976,7 @@ def apply_glossary_to_chapters(slug, selected_rules):
             write_json(_undo_apply_path(slug), undo_payload)
             if proj_changed:
                 save_project(slug, proj)
+            _notify_listen_cache_clear(slug)
             log_event("apply_glossary (%s): %d replacements across %d chapters, %d titles, synopsis=%s"
                       % (slug, replaced, chapters_updated, titles_updated, synopsis_updated))
 
@@ -2795,8 +2989,10 @@ def apply_glossary_to_chapters(slug, selected_rules):
         }
 
 
-def undo_glossary_apply(slug):
-    """1.5.1: Restore pre-apply polished chapters, titles, and synopsis from glossary_apply_undo.json."""
+def undo_glossary_apply(slug, force_all=False):
+    """1.5.6: Restore pre-apply polished chapters, titles, and synopsis from glossary_apply_undo.json.
+    By default (force_all=False), preserves chapters that were edited or re-polished AFTER the Apply run and
+    reports them in skipped_modified. Always refreshes chapter word counts and clears Listen caches."""
     with _LOCK:
         if JOB.get("running"):
             raise RuntimeError("a polish job is running; stop it before undoing")
@@ -2806,17 +3002,50 @@ def undo_glossary_apply(slug):
         data = read_json(up, {}) or {}
         proj = load_project(slug)
         by_num = {str(int(c.get("num") or 0)): c for c in (proj.get("chapters") or [])}
+        created_ts = float(data.get("created_ts") or 0.0)
+        if not created_ts and data.get("created_at"):
+            try:
+                created_ts = time.mktime(time.strptime(str(data["created_at"]), "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                created_ts = 0.0
+
         restored_chapters = 0
+        skipped_modified = []
+        remaining_chapters = {}
         proj_changed = False
         for k, snap in (data.get("chapters") or {}).items():
             if not isinstance(snap, dict):
                 continue
             num = int(k)
+            p = pol_path(slug, num)
+            ch_rec = by_num.get(k)
+            post_modified = False
+            if not force_all:
+                if snap.get("text") is not None and p.is_file():
+                    if snap.get("applied_hash"):
+                        if _text_hash(read_text(p)) != snap["applied_hash"]:
+                            post_modified = True
+                    elif created_ts > 0:
+                        try:
+                            if p.stat().st_mtime > created_ts + 2.0:
+                                post_modified = True
+                        except OSError:
+                            pass
+                if not post_modified and snap.get("title") is not None and ch_rec is not None:
+                    if snap.get("applied_title") is not None and str(ch_rec.get("polished_title") or "") != str(snap["applied_title"]):
+                        post_modified = True
+            if post_modified:
+                skipped_modified.append(num)
+                remaining_chapters[k] = snap
+                continue
             if snap.get("text") is not None:
-                write_text(pol_path(slug, num), snap["text"])
+                write_text(p, snap["text"])
                 restored_chapters += 1
-            if snap.get("title") is not None and k in by_num:
-                by_num[k]["polished_title"] = snap["title"]
+                if ch_rec is not None:
+                    ch_rec["polished_words"] = words(snap["text"])
+                    proj_changed = True
+            if snap.get("title") is not None and ch_rec is not None:
+                ch_rec["polished_title"] = snap["title"]
                 proj_changed = True
         restored_synopsis = False
         if data.get("synopsis_polished") is not None:
@@ -2825,12 +3054,27 @@ def undo_glossary_apply(slug):
             proj_changed = True
         if proj_changed:
             save_project(slug, proj)
-        try:
-            up.unlink()
-        except OSError:
-            pass
-        log_event("undo_glossary_apply (%s): restored %d chapters, synopsis=%s" % (slug, restored_chapters, restored_synopsis))
-        return {"restored_chapters": restored_chapters, "restored_synopsis": restored_synopsis, "can_undo": False}
+        if remaining_chapters and not force_all:
+            data["chapters"] = remaining_chapters
+            data["synopsis_polished"] = None
+            write_json(up, data)
+            still_can_undo = True
+        else:
+            try:
+                up.unlink()
+            except OSError:
+                pass
+            still_can_undo = False
+        _notify_listen_cache_clear(slug)
+        skipped_modified.sort()
+        log_event("undo_glossary_apply (%s): restored %d chapters, skipped_modified=%d, synopsis=%s, force_all=%s"
+                  % (slug, restored_chapters, len(skipped_modified), restored_synopsis, force_all))
+        return {
+            "restored_chapters": restored_chapters,
+            "skipped_modified": skipped_modified,
+            "restored_synopsis": restored_synopsis,
+            "can_undo": still_can_undo,
+        }
 
 
 # ---------------------------------------------------------------- 1.5.3: Post-Polish Quality Check + Pass 2
@@ -3212,7 +3456,7 @@ def _get_prenorm_engine(slug, gl):
     if cached and cached[0] == mt:
         return cached[1], cached[2]
     rules = build_glossary_replace_rules(gl, stats=book_word_stats(slug, gl))
-    rx, lut = _compile_replace_engine(rules)
+    rx, lut = _compile_replace_engine(rules, protect=_glossary_name_context(gl)["protect_names"])
     _PRENORM_CACHE[slug] = (mt, rx, lut)
     return rx, lut
 

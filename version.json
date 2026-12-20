@@ -1,28 +1,28 @@
 {
-  "version": "1.5.5",
-  "tag": "v1.5.5",
-  "released": "2026-12-19",
+  "version": "1.5.6",
+  "tag": "v1.5.6",
+  "released": "2026-12-20",
   "notes": [
-    "1-click 'Fix & Check Novel' button in the top bar: runs all 5 cleanup and quality steps automatically with live step-by-step progress and a Stop button — (1) Clean Glossary (with automatic backup), (2) Apply safe glossary name/term fixes to polished chapters (with Undo backup), (3) Regenerate any duplicate or missing chapter titles from polished text, (4) Run post-polish Quality Check, and (5) Automatically re-polish any weak or flagged chapters, finishing with a plain-English summary."
+    "Safe glossary replace rules for both aliases and terms (blocks 1-2 letter fragments, single-token self-prefixes, and shared character surnames), strictly idempotent replace engine (no nested word doubling or false Quality Check hits), tighter twin-merge & auto-glossary guardrails, safer Undo that preserves post-Apply edits, live Listen refresh after Apply/Undo/Fix & Check/Regenerate Titles/Edit Save, a Clean pronunciation list button (preserving manual rows), and bounded Listen audio caching to prevent MemoryError crashes."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72910111,
-        "sha256": "02cf1786f789a44f74abb11ecdc622ceb8c300338a3424b2ceb26b8d39890aa6"
+        "size": 72925384,
+        "sha256": "49e7906c3ce907c97612f234042aebeb7011a7278140fcdacc707aeda9241b7b"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32451906,
-        "sha256": "99583b4164888322b0d25e54f3793497888aca72aeccef346b59e1e9d7b2352a"
+        "size": 32459924,
+        "sha256": "4ba637e2058dc7edb32b72841abddcf1c480b9f57e1e4b3c8859cd82bf6c6040"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10813003,
-      "sha256": "912937d361d0a9bcec86e0d1451413baf6780107c91f3d455894fb3404d17305"
+      "size": 10809201,
+      "sha256": "6934535fdbb45f6c6409b97cf3247cea3cedb75dced67a11d7c5e9ed81900600"
     }
   }
 }

@@ -19,6 +19,7 @@
     "<label>Speed <input id='lsSpeed' type='range' min='0.6' max='1.6' step='0.05'> <span id='lsSpeedV'></span></label>" +
     "<label>Volume <input id='lsVol' type='range' min='0' max='1' step='0.05'></label>" +
     "<label title='Extra wait after each paragraph before the next one starts'>Pause between sentences <input id='lsPause' type='range' min='0' max='1.5' step='0.05'> <span id='lsPauseV'></span></label>" +
+    "<label title='Stop reading after a while (the countdown only runs while playing)'>Sleep <select id='lsSleep'><option value='off'>Off</option><option value='15'>15 minutes</option><option value='30'>30 minutes</option><option value='45'>45 minutes</option><option value='60'>60 minutes</option><option value='90'>90 minutes</option><option value='end'>End of chapter</option></select> <span id='lsSleepLeft' class='lssleep'></span></label>" +
     "<label title='For this book: read every chapter from the original text, polished or not (1.4.0)'><input type='checkbox' id='lsOrig'> Read the original text (no polishing)</label>" +
     "<button id='lsPronBtn'>Name pronunciation</button></div>" +
     "<div id='lsPron'><div class='muted' style='margin-bottom:6px'>How names are spoken. This only changes the speech, never the chapter text. " +
@@ -168,6 +169,48 @@
     var c = L.chapters[idxOf(L.ch)];
     info((c ? "Chapter " + c.num + ": " + c.title : "") + "  \u2014  paragraph " + (L.i + 1) + " of " + L.paras.length + (L.playing ? "" : "  (paused)"));
   }
+
+  // ---- 1.5.7: sleep timer (never remembered between sessions; always starts Off)
+  var SL = { mode: "off", left: 0, since: 0, running: false, due: false, fade: 1, stopMsg: "" };
+  function slLeft() { if (SL.mode !== "time") return Infinity; return Math.max(0, SL.left - (SL.running ? Date.now() - SL.since : 0)); }
+  function slRun() { if (SL.mode === "time" && !SL.running && L.playing) { SL.since = Date.now(); SL.running = true; } }
+  function slFreeze() { if (SL.running) { SL.left = slLeft(); SL.running = false; } }
+  function slOutVol() { return (L.state ? L.state.volume : 0.9) * SL.fade; }
+  function slApplyVol() { var v = slOutVol(); if (L.wa) L.wa.setVolume(v); if (L.fb) L.fb.setVolume(v); }
+  function slShow() {
+    var el = $("lsSleepLeft"); if (!el) return;
+    if (SL.mode === "end") { el.textContent = "after this chapter"; return; }
+    if (SL.mode !== "time") { el.textContent = ""; return; }
+    var s = Math.ceil(slLeft() / 1000);
+    el.textContent = Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
+  }
+  function slCancel() { SL.mode = "off"; SL.running = false; SL.due = false; SL.fade = 1; if ($("lsSleep")) $("lsSleep").value = "off"; slApplyVol(); slShow(); }
+  // Called when a paragraph has finished (from onClipEnded). True = the sleep timer stopped playback here.
+  function slAfterPara() {
+    var last = L.i + 1 >= L.paras.length;
+    if (SL.mode === "time" && (SL.due || slLeft() <= 0)) SL.due = true;
+    var stop = (SL.mode === "end" && last) || (SL.mode === "time" && SL.due);
+    if (!stop) return false;
+    setPlaying(false);
+    slCancel();
+    SL.stopMsg = "Sleep timer: stopped here. Press Play to go on.";
+    if (!last) { L.i++; mark(false); saveState(); info(SL.stopMsg); SL.stopMsg = ""; return true; }
+    var nx = nextChNum(L.ch);
+    if (nx != null) openCh(nx, 0, false).then(function () { if (SL.stopMsg) { info(SL.stopMsg); SL.stopMsg = ""; } });
+    else { mark(false); saveState(); info(SL.stopMsg); SL.stopMsg = ""; }
+    return true;
+  }
+  function slTick() {
+    if (SL.mode !== "time") return;
+    var left = slLeft();
+    if (left <= 0) { SL.due = true; if (SL.fade !== 0.3) { SL.fade = 0.3; slApplyVol(); } }
+    else if (left < 30000) { SL.fade = 0.3 + 0.7 * (left / 30000); slApplyVol(); }
+    else if (SL.fade !== 1) { SL.fade = 1; slApplyVol(); }
+    // time ran out during the pause between paragraphs: that paragraph is already finished, so stop now
+    if (SL.due && L.playing && L.gapT) slAfterPara();
+    slShow();
+  }
+  setInterval(slTick, 500);
   function clearTimers() { clearTimeout(L.gapT); clearTimeout(L.endT); L.gapT = L.endT = null; }
   function openCh(n, i, keepPlaying) {
     L.token++;
@@ -181,6 +224,7 @@
       L.curSig = (meta && meta.sig) || "";
       renderList(); renderText(); saveState();
       if (keepPlaying && L.playing) playCurrent();
+      else if (SL.stopMsg) { info(SL.stopMsg); SL.stopMsg = ""; }
     }).catch(function (e) { info(e.message); });
   }
   function prefetch() {
@@ -215,7 +259,7 @@
       if (L.player && L.player !== pl) L.player.stop();
       L.player = pl;
       L.clipDone = -1;
-      return Promise.resolve(pl.play(a.buf, a.url, L.state.volume)).then(function () {
+      return Promise.resolve(pl.play(a.buf, a.url, slOutVol())).then(function () {
         if (t !== L.token) return;
         // safety net: if "ended" never arrives, move on after the clip length + 2 s
         if (a.buf) { clearTimeout(L.endT); L.endT = setTimeout(function () { if (t === L.token) onClipEnded(pl); }, a.buf.duration * 1000 + 2000); }
@@ -237,7 +281,7 @@
     L.playing = on;
     $("lsPlay").innerHTML = on ? "&#10074;&#10074; Pause" : "&#9654; Play";
     $("lsPlay").classList.toggle("playing", on);
-    if (!on) { L.token++; clearTimers(); stopAll(); }
+    if (!on) { L.token++; clearTimers(); stopAll(); slFreeze(); } else slRun();
   }
   function pauseVal() { var p = L.state ? parseFloat(L.state.pause) : NaN; return isFinite(p) ? Math.max(0, Math.min(p, 1.5)) : 0.3; }
   function onClipEnded(pl) {
@@ -247,7 +291,8 @@
     var t = L.token;
     // wait for the chosen pause before starting the next paragraph (the finished clip is left alone meanwhile)
     clearTimeout(L.gapT);
-    L.gapT = setTimeout(function () { L.gapT = null; if (t === L.token && L.playing) advance(); }, Math.round(pauseVal() * 1000));
+    L.gapT = setTimeout(function () { L.gapT = null; if (t === L.token && L.playing && !slAfterPara()) advance(); }, Math.round(pauseVal() * 1000));
+    if (SL.mode === "time" && (SL.due || slLeft() <= 0)) { SL.due = true; }
   }
 
   function refreshList() {
@@ -280,7 +325,7 @@
         jpost("/api/projects/" + encodeURIComponent(L.slug) + "/listen/pronunciation", { entries: collectPron() }).catch(function () {});
       }
     }
-    setPlaying(false); dropCache();
+    setPlaying(false); dropCache(); slCancel();
     L.slug = slug || ""; L.state = null; L.ch = null; L.curSig = ""; L.paras = []; L.chCache = {}; $("lsText").innerHTML = "";
     $("lsPronRows").innerHTML = ""; PR.saved = "[]"; showDirty();
     if (!L.slug) { $("lsList").innerHTML = ""; info("Pick a book at the top, then press Play."); return; }
@@ -327,7 +372,15 @@
   $("lsVoice").onchange = function () { L.state.voice = this.value; dropCache(); saveState(); if (L.playing) playCurrent(); };
   $("lsSpeed").oninput = function () { $("lsSpeedV").textContent = this.value + "x"; };
   $("lsSpeed").onchange = function () { L.state.speed = parseFloat(this.value); dropCache(); saveState(); if (L.playing) playCurrent(); };
-  $("lsVol").oninput = function () { L.state.volume = parseFloat(this.value); if (L.wa) L.wa.setVolume(L.state.volume); if (L.fb) L.fb.setVolume(L.state.volume); saveState(); };
+  $("lsVol").oninput = function () { L.state.volume = parseFloat(this.value); slApplyVol(); saveState(); };
+  $("lsSleep").onchange = function () {
+    var v = this.value;
+    SL.running = false; SL.due = false; SL.fade = 1; slApplyVol();
+    if (v === "end") SL.mode = "end";
+    else if (v === "off") SL.mode = "off";
+    else { SL.mode = "time"; SL.left = parseInt(v, 10) * 60000; slRun(); }
+    slShow();
+  };
   $("lsPause").oninput = function () { if (!L.state) return; L.state.pause = parseFloat(this.value); $("lsPauseV").textContent = pauseVal().toFixed(2) + " s"; saveState(); };
   $("lsAuto").onchange = function () { L.state.auto_names = this.checked; dropCache(); saveState(); };
   document.addEventListener("keydown", function (ev) {

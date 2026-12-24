@@ -23,3 +23,5 @@
 #lsPronRows tr.dirty input { border-color:var(--warn); box-shadow:0 0 0 1px var(--warn); }
 #lsPronHint { color:var(--warn); margin:0 8px; font-weight:600; }
 #lsPronSave.unsaved { border-color:var(--warn); box-shadow:0 0 0 2px var(--warn); }
+/* 1.5.7 sleep timer countdown (uses the theme colours, so it is readable in the TV theme) */
+.lssleep { color:var(--text); font-variant-numeric:tabular-nums; font-weight:600; }

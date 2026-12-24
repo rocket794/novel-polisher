@@ -64,6 +64,7 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
     <div class="row" style="justify-content:center">
       <label>Speed <select id="speed"><option>0.75</option><option>0.9</option><option selected>1</option><option>1.1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option></select></label>
       <label class="bar" style="min-width:12em">Volume <input id="vol" type="range" min="0" max="1" step="0.05" value="1"></label>
+      <label title="Stop playing after a while (the countdown only runs while playing)">Sleep <select id="sleep"><option value="off">Off</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option><option value="90">90 minutes</option><option value="end">End of chapter</option></select> <span id="sleepLeft" style="font-weight:600"></span></label>
     </div>
     <div id="sync" class="muted" style="font-size:.85em;text-align:center"></div>
     <div id="chs" class="chs"></div>
@@ -109,6 +110,7 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
     });
   }
   function openBook(b) {
+    slCancel();
     P.local = null; P.book = b; localStorage.setItem("np_player_book", b.id);
     $("lib").style.display = "none"; $("pl").style.display = "";
     $("bTitle").textContent = b.title;
@@ -192,19 +194,71 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
   $("nextCh").onclick = function () { jumpCh(1); };
   $("speed").onchange = function () { au.playbackRate = parseFloat(this.value) || 1; save(true); };
   $("vol").value = localStorage.getItem("np_player_vol") || "1"; au.volume = parseFloat($("vol").value);
-  $("vol").oninput = function () { au.volume = parseFloat(this.value); localStorage.setItem("np_player_vol", this.value); };
+  $("vol").oninput = function () { SLP.user = parseFloat(this.value); slApplyVol(); localStorage.setItem("np_player_vol", this.value); };
   $("seek").oninput = function () { if (au.duration) au.currentTime = au.duration * this.value / 1000; };
   $("seek").onchange = function () { save(true); };
   $("libBtn").onclick = function () { var l = $("lib"); l.style.display = l.style.display === "none" ? "" : "none"; if (l.style.display === "") loadLib(); };
-  au.addEventListener("play", function () { $("play").innerHTML = "&#10074;&#10074;"; });
-  au.addEventListener("pause", function () { $("play").innerHTML = "&#9654;"; save(true); });
+  // 1.5.7: sleep timer (never remembered between sessions; always starts Off). Remaining time comes from timestamps.
+  var SLP = { mode: "off", left: 0, since: 0, running: false, fade: 1, user: parseFloat($("vol").value) || 0 };
+  function slLeft() { return Math.max(0, SLP.left - (SLP.running ? Date.now() - SLP.since : 0)); }
+  function slApplyVol() { try { au.volume = Math.max(0, Math.min(1, SLP.user * SLP.fade)); } catch (e) {} }
+  function slShow() {
+    var el = $("sleepLeft");
+    if (SLP.mode === "end") { el.textContent = "after this chapter"; return; }
+    if (SLP.mode !== "time") { el.textContent = ""; return; }
+    var s = Math.ceil(slLeft() / 1000);
+    el.textContent = Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
+  }
+  function slCancel() { SLP.mode = "off"; SLP.running = false; SLP.fade = 1; if ($("sleep")) $("sleep").value = "off"; slApplyVol(); if ($("sleepLeft")) slShow(); }
+  function slStop(at) {
+    au.pause();
+    if (at != null && isFinite(at) && Math.abs(au.currentTime - at) > 0.05) { try { au.currentTime = at; } catch (e) {} }
+    slCancel();
+    $("sync").textContent = "Sleep timer: stopped here. Press Play to go on.";
+    save(true);
+  }
+  function slChapterEnd() {
+    var c = chapters(), k = curCh(), t = au.currentTime;
+    if (!c.length) return au.duration || Infinity;
+    for (var i = 0; i < c.length; i++) if (c[i].start > t + 0.3) return c[i].start;
+    return au.duration || Infinity;
+  }
+  function slCheck() {
+    if (SLP.mode === "off" || au.paused) return;
+    if (SLP.mode === "end") {
+      var e = slChapterEnd();
+      if (au.currentTime >= e - 0.25) slStop(e < (au.duration || Infinity) ? e : null);
+      return;
+    }
+    var left = slLeft();
+    if (left <= 0) { slStop(null); return; }
+    var f = left < 30000 ? left / 30000 : 1;   // fade to silence over the last 30 seconds
+    if (Math.abs(f - SLP.fade) > 0.005) { SLP.fade = f; slApplyVol(); }
+    slShow();
+  }
+  $("sleep").onchange = function () {
+    var v = this.value;
+    SLP.running = false; SLP.fade = 1; slApplyVol();
+    if (v === "end") SLP.mode = "end";
+    else if (v === "off") SLP.mode = "off";
+    else { SLP.mode = "time"; SLP.left = parseInt(v, 10) * 60000; if (!au.paused) { SLP.since = Date.now(); SLP.running = true; } }
+    $("sync").textContent = "";
+    slShow();
+  };
+  setInterval(slCheck, 500);
+  au.addEventListener("play", function () { $("play").innerHTML = "&#10074;&#10074;"; if (SLP.mode === "time" && !SLP.running) { SLP.since = Date.now(); SLP.running = true; } });
+  au.addEventListener("pause", function () { $("play").innerHTML = "&#9654;"; if (SLP.running) { SLP.left = slLeft(); SLP.running = false; } slShow(); save(true); });
   au.addEventListener("timeupdate", function () {
     $("tNow").textContent = fmt(au.currentTime); $("tLen").textContent = fmt(au.duration);
     if (document.activeElement !== $("seek") && au.duration) $("seek").value = Math.round(au.currentTime / au.duration * 1000);
     var before = $("cTitle").textContent; markCh(false); if ($("cTitle").textContent !== before) { markCh(true); media(); }
     if (!au.paused) save(false);
+    slCheck();
   });
-  au.addEventListener("ended", function () { if (!P.local && P.vol + 1 < vols().length) loadVol(P.vol + 1, 0, true); else save(true); });
+  au.addEventListener("ended", function () {
+    if (SLP.mode !== "off") { slStop(null); return; }
+    if (!P.local && P.vol + 1 < vols().length) loadVol(P.vol + 1, 0, true); else save(true);
+  });
   window.addEventListener("pagehide", function () { save(true); });
 
   if (!PHONE) {
@@ -212,6 +266,7 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
     document.addEventListener("dragover", function (e) { e.preventDefault(); });
     document.addEventListener("drop", function (e) {
       e.preventDefault(); var f = e.dataTransfer.files[0]; if (!f) return;
+      slCancel();
       P.local = URL.createObjectURL(f); P.localName = f.name;
       P.book = { id: "local", title: f.name.replace(/\.m4b$/i, ""), author: "", cover: false, volumes: [{ label: f.name, chapters: [] }] };
       $("lib").style.display = "none"; $("pl").style.display = ""; $("bTitle").textContent = P.book.title; $("cover").style.display = "none";

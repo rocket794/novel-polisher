@@ -1,28 +1,28 @@
 {
-  "version": "1.5.6",
-  "tag": "v1.5.6",
-  "released": "2026-12-20",
+  "version": "1.5.7",
+  "tag": "v1.5.7",
+  "released": "2026-12-24",
   "notes": [
-    "Safe glossary replace rules for both aliases and terms (blocks 1-2 letter fragments, single-token self-prefixes, and shared character surnames), strictly idempotent replace engine (no nested word doubling or false Quality Check hits), tighter twin-merge & auto-glossary guardrails, safer Undo that preserves post-Apply edits, live Listen refresh after Apply/Undo/Fix & Check/Regenerate Titles/Edit Save, a Clean pronunciation list button (preserving manual rows), and bounded Listen audio caching to prevent MemoryError crashes."
+    "Sleep timer in the Listen tab and the audiobook player: choose 15, 30, 45, 60 or 90 minutes or End of chapter. The countdown only runs while playing, the sound fades near the end, and playback stops when the time is up."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
     "assets": {
       "listen": {
         "name": "NovelPolisher-listen.exe",
-        "size": 72925384,
-        "sha256": "49e7906c3ce907c97612f234042aebeb7011a7278140fcdacc707aeda9241b7b"
+        "size": 72927930,
+        "sha256": "6b86c6cc6f4bffb975b7d655de7ce3f5376513001a9de3fb2ad0693d991abcca"
       },
       "plain": {
         "name": "NovelPolisher-plain.exe",
-        "size": 32459924,
-        "sha256": "4ba637e2058dc7edb32b72841abddcf1c480b9f57e1e4b3c8859cd82bf6c6040"
+        "size": 32461781,
+        "sha256": "a7f12c0ac6cb6843442de530cd9015dba68921000c06649e460dcef715093285"
       }
     },
     "updater": {
       "name": "Updater.exe",
-      "size": 10809201,
-      "sha256": "6934535fdbb45f6c6409b97cf3247cea3cedb75dced67a11d7c5e9ed81900600"
+      "size": 10812508,
+      "sha256": "8636a804be6d52f54ffc41fea6c437391f5595444c6feaf132ccc75a0993fc0a"
     }
   }
 }
